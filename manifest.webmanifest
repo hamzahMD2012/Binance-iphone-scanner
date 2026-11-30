@@ -1,0 +1,1 @@
+{"name":"Binance Read-only Scanner","short_name":"Binance Scan","start_url":"/","display":"standalone","background_color":"#080d19","theme_color":"#0b1020","description":"Read-only Binance market scanner and backtester","icons":[{"src":"/static/icon-192.png","sizes":"192x192","type":"image/png"},{"src":"/static/icon-512.png","sizes":"512x512","type":"image/png"}]}
