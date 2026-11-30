@@ -2,9 +2,5 @@ services:
   - type: web
     name: binance-readonly-scanner
     runtime: docker
-    plan: starter
+    plan: free
     healthCheckPath: /health
-    disk:
-      name: scanner-data
-      mountPath: /app/data
-      sizeGB: 5
