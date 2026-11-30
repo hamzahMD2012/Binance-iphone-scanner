@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""180-day Binance spot/USDT-M futures backtest for the v4 intraday/scalping rules.
+Downloads public 1m klines, resamples higher timeframes, uses next-bar entries,
+conservative stop-first intrabar handling, partial exits, fees and slippage.
+"""
+import argparse, json, os, time
+from datetime import datetime, timezone, timedelta
+import requests
+import numpy as np
+import pandas as pd
+
+SPOT='https://api.binance.com'; FUT='https://fapi.binance.com'
+COLS=['open_time','open','high','low','close','volume','close_time','quote_volume','trades','taker_buy_base','taker_buy_quote','ignore']
+
+def get_session():
+    s=requests.Session(); s.headers['User-Agent']='Binance-Scanner-180D-Backtest/1.0'; return s
+S=get_session()
+
+def fetch_1m(mode,symbol,days,cache_dir):
+    os.makedirs(cache_dir,exist_ok=True); path=os.path.join(cache_dir,f'{mode}_{symbol}_{days}d_1m.csv')
+    if os.path.exists(path):
+        df=pd.read_csv(path)
+        if len(df)>100: return df
+    base=FUT if mode=='Futures' else SPOT
+    endpoint='/fapi/v1/klines' if mode=='Futures' else '/api/v3/klines'
+    end=int(datetime.now(timezone.utc).timestamp()*1000); start=end-days*86400000
+    limit=1500 if mode=='Futures' else 1000; rows=[]; cursor=start
+    while cursor<end:
+        for attempt in range(5):
+            try:
+                r=S.get(base+endpoint,params={'symbol':symbol,'interval':'1m','startTime':cursor,'endTime':end,'limit':limit},timeout=25)
+                if r.status_code==429: time.sleep(2+attempt*2); continue
+                r.raise_for_status(); batch=r.json(); break
+            except Exception:
+                if attempt==4: raise
+                time.sleep(1+attempt)
+        if not batch: break
+        rows.extend(batch); nxt=int(batch[-1][0])+60000
+        if nxt<=cursor: break
+        cursor=nxt
+        if len(batch)<limit: break
+        time.sleep(0.08)
+    df=pd.DataFrame(rows,columns=COLS).drop_duplicates('open_time')
+    for c in ['open','high','low','close','volume','quote_volume','taker_buy_base']:
+        df[c]=pd.to_numeric(df[c],errors='coerce')
+    df['open_time']=pd.to_numeric(df.open_time)
+    df=df.sort_values('open_time').reset_index(drop=True)
+    df.to_csv(path,index=False)
+    return df
+
+def resample(df,rule):
+    x=df.copy(); x.index=pd.to_datetime(x.open_time,unit='ms',utc=True)
+    out=x.resample(rule, label='left',closed='left').agg({
+        'open':'first','high':'max','low':'min','close':'last','volume':'sum',
+        'quote_volume':'sum','taker_buy_base':'sum','open_time':'first'})
+    out=out.dropna(subset=['open','high','low','close']).reset_index(drop=True)
+    return out
+
+def ema(s,n): return s.ewm(span=n,adjust=False).mean()
+def rsi(s,n=14):
+    d=s.diff(); up=d.clip(lower=0).ewm(alpha=1/n,adjust=False).mean(); dn=(-d.clip(upper=0)).ewm(alpha=1/n,adjust=False).mean()
+    return 100-100/(1+up/dn.replace(0,np.nan))
+def enrich(f):
+    f=f.copy(); c=f.close
+    for n in [9,20,50,200]: f[f'ema{n}']=ema(c,n)
+    f['rsi7']=rsi(c,7); f['rsi14']=rsi(c,14)
+    f['vol_x']=f.volume/f.volume.rolling(20).mean().shift(1).replace(0,np.nan)
+    tr=pd.concat([f.high-f.low,(f.high-c.shift()).abs(),(f.low-c.shift()).abs()],axis=1).max(axis=1)
+    f['atr']=tr.ewm(alpha=1/14,adjust=False).mean(); f['buy_ratio']=f.taker_buy_base/f.volume.replace(0,np.nan)
+    dates=pd.to_datetime(f.open_time,unit='ms',utc=True).dt.strftime('%Y-%m-%d')
+    typ=(f.high+f.low+c)/3; f['vwap']=(typ*f.volume).groupby(dates).cumsum()/f.volume.groupby(dates).cumsum().replace(0,np.nan)
+    up=f.high.diff(); dn=-f.low.diff(); pdm=up.where((up>dn)&(up>0),0.0); mdm=dn.where((dn>up)&(dn>0),0.0)
+    atr=tr.ewm(alpha=1/14,adjust=False).mean().replace(0,np.nan)
+    pdi=100*pdm.ewm(alpha=1/14,adjust=False).mean()/atr; mdi=100*mdm.ewm(alpha=1/14,adjust=False).mean()/atr
+    dx=100*(pdi-mdi).abs()/(pdi+mdi).replace(0,np.nan); f['adx']=dx.ewm(alpha=1/14,adjust=False).mean()
+    f['prior_high20']=f.high.rolling(20).max().shift(1); f['prior_low20']=f.low.rolling(20).min().shift(1)
+    f['prior_high5']=f.high.rolling(5).max().shift(1); f['prior_low5']=f.low.rolling(5).min().shift(1)
+    return f
+
+def trend_ok(r,side): return r.close>r.ema20>r.ema50 if side=='LONG' else r.close<r.ema20<r.ema50
+def detect(f,side):
+    if len(f)<25:return 'No clean setup',False
+    c,p=f.iloc[-1],f.iloc[-2]
+    if side=='LONG':
+        pull=c.low<=c.ema20*1.003 and c.close>c.ema20 and c.close>c.open
+        vw=p.close<=p.vwap and c.close>c.vwap and c.close>c.ema9
+        br=c.close>c.prior_high20 and c.vol_x>=1.35
+    else:
+        pull=c.high>=c.ema20*.997 and c.close<c.ema20 and c.close<c.open
+        vw=p.close>=p.vwap and c.close<c.vwap and c.close<c.ema9
+        br=c.close<c.prior_low20 and c.vol_x>=1.35
+    if br:return 'Range breakout + relative volume',True
+    if vw:return 'VWAP reclaim / loss',True
+    if pull:return 'EMA20 pullback rejection',True
+    return 'No clean setup',False
+def trigger(f,side,scalp=False):
+    if len(f)<8:return False
+    c,p=f.iloc[-1],f.iloc[-2]
+    if side=='LONG':
+        struct=c.close>c.ema9>c.ema20; mom=48<=c.rsi7<=(78 if scalp else 76); br=pd.notna(c.prior_high5) and c.close>c.prior_high5; rec=p.close<=p.ema9 and c.close>c.ema9; flow=c.buy_ratio>=.50
+    else:
+        struct=c.close<c.ema9<c.ema20; mom=(22 if scalp else 24)<=c.rsi7<=52; br=pd.notna(c.prior_low5) and c.close<c.prior_low5; rec=p.close>=p.ema9 and c.close<p.ema9; flow=c.buy_ratio<=.50
+    return bool(struct and mom and flow and (br or rec))
+def score(side,mode,frames):
+    d,h4,h1,m15,m5,m1=[f.iloc[-1] for f in frames]
+    a={k:trend_ok(r,side) for k,r in zip(['1D','4H','1H','15M','5M'],[d,h4,h1,m15,m5])}
+    setup_i,ok_i=detect(frames[3],side); trig_i=trigger(frames[4],side,False)
+    fi=(m5.buy_ratio>=.53) if side=='LONG' else (m5.buy_ratio<=.47)
+    si=sum([8*a['1D'],20*a['4H'],20*a['1H'],15*a['15M'],12*ok_i,10*trig_i,5*(pd.notna(m5.vol_x) and m5.vol_x>=1.25),5*fi,5*(pd.notna(m15.adx) and m15.adx>=18)])
+    setup_s,ok_s=detect(frames[4],side); trig_s=trigger(frames[5],side,True)
+    fs=(m1.buy_ratio>=.52) if side=='LONG' else (m1.buy_ratio<=.48)
+    ss=sum([10*a['1H'],15*a['15M'],20*a['5M'],15*ok_s,20*trig_s,5*(pd.notna(m1.vol_x) and m1.vol_x>=1.15),5*fs,10])
+    return (min(100,int(si)),setup_i,trig_i),(min(100,int(ss)),setup_s,trig_s)
+
+def trade_sim(bars,entry_i,side,entry,stop_dist,horizon,fee,slip_bps,capital,risk_pct,leverage):
+    scalp=horizon=='Scalping'; stop_dist=max(stop_dist,entry*(.0008 if scalp else .0015)); r2=1.8 if scalp else 2.0
+    risk=capital*risk_pct/100; qty=risk/stop_dist
+    qty=min(qty,capital/entry) if leverage==1 else min(qty,capital*leverage/entry)
+    if qty<=0:return None
+    stop=entry-stop_dist if side=='LONG' else entry+stop_dist
+    t1=entry+stop_dist if side=='LONG' else entry-stop_dist
+    t2=entry+stop_dist*r2 if side=='LONG' else entry-stop_dist*r2
+    # 50% at T1; remainder at T2 or stop. Use next-bar open for entry and adverse slippage.
+    slip=slip_bps/10000; ent=entry*(1+slip if side=='LONG' else 1-slip)
+    half=qty*.5; rem=qty; pnl=0; exit_notional=0.0; exit_time=None; reason='TIME'
+    maxbars=240 if scalp else 1440
+    for j in range(entry_i,min(len(bars),entry_i+maxbars)):
+        b=bars.iloc[j]; lo=float(b.low); hi=float(b.high)
+        if side=='LONG':
+            stop_hit=lo<=stop; t1_hit=hi>=t1; t2_hit=hi>=t2
+        else:
+            stop_hit=hi>=stop; t1_hit=lo<=t1; t2_hit=lo<=t2
+        # Conservative ambiguity rule: stop wins if stop and target touch in same candle.
+        if stop_hit:
+            ex=stop*(1-slip if side=='LONG' else 1+slip)
+            pnl += rem*(ex-ent); exit_notional += rem*ex; rem=0; reason='STOP'; exit_time=int(b.open_time); break
+        if rem>0 and t1_hit:
+            ex=t1*(1-slip if side=='LONG' else 1+slip)
+            pnl += half*(ex-ent); exit_notional += half*ex; rem -= half; reason='T1'
+        if rem>0 and t2_hit:
+            ex=t2*(1-slip if side=='LONG' else 1+slip)
+            pnl += rem*(ex-ent); exit_notional += rem*ex; rem=0; reason='T2'; exit_time=int(b.open_time); break
+    if exit_time is None:
+        b=bars.iloc[min(len(bars)-1,entry_i+maxbars-1)]; ex=float(b.close)*(1-slip if side=='LONG' else 1+slip)
+        pnl += rem*(ex-ent); exit_notional += rem*ex; exit_time=int(b.open_time)
+    # Charge fees on entry and all partial/final exit notionals.
+    pnl-=fee*(qty*ent+exit_notional)
+    return {'side':side,'horizon':horizon,'entry_time':int(bars.iloc[entry_i].open_time),'exit_time':exit_time,'entry':ent,'stop':stop,'target1':t1,'target2':t2,'qty':qty,'pnl':pnl,'reason':reason}
+
+def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage):
+    one=resample(raw,'1min'); f1=enrich(one)
+    frames={'1m':f1,'5m':enrich(resample(raw,'5min')),'15m':enrich(resample(raw,'15min')),'1h':enrich(resample(raw,'1h')),'4h':enrich(resample(raw,'4h')),'1d':enrich(resample(raw,'1D'))}
+    # Evaluate only at closed 1m bars. Align each timeframe by its latest fully closed bar.
+    maps={k:pd.to_datetime(v.open_time,unit='ms',utc=True).astype('int64').to_numpy()//10**6 for k,v in frames.items()}
+    trades=[]; next_free={'Intraday':-1,'Scalping':-1}; sides=['LONG'] if mode=='Spot' else ['LONG','SHORT']
+    start_i=2500
+    for i in range(start_i,len(f1)-2):
+        ts=int(f1.iloc[i].open_time)
+        ix={k:int(np.searchsorted(maps[k],ts,side='right')-1) for k in maps}
+        if any(ix[k] < need for k,need in [('1d',50),('4h',50),('1h',50),('15m',30),('5m',30),('1m',30)]):continue
+        fs=[frames[k].iloc[:ix[k]+1] for k in ['1d','4h','1h','15m','5m','1m']]
+        # avoid lookahead: resampled candle timestamp is its opening time, and must have closed by ts
+        if any(int(fs[n].iloc[-1].open_time)+dur>ts for n,dur in enumerate([86400000,14400000,3600000,900000,300000,60000])):continue
+        for side in sides:
+            (si,setup_i,ti),(ss,setup_s,tsc)=score(side,mode,fs)
+            for hz,sc,setup,trig in [('Intraday',si,setup_i,ti),('Scalping',ss,setup_s,tsc)]:
+                floor=75 if hz=='Scalping' else 70
+                if sc<floor or not trig or setup=='No clean setup':continue
+                if hz=='Intraday' and ts % 300000 != 0: continue
+                if ts < next_free[hz]: continue
+                # next 1m open is the first executable price after signal close
+                nxt=f1.iloc[i+1]; entry=float(nxt.open)
+                m1=fs[5].iloc[-1]; m5=fs[4].iloc[-1]; m15=fs[3].iloc[-1]
+                dist=max(1.45*float(m1.atr),.50*float(m5.atr)) if hz=='Scalping' else 1.5*float(m15.atr)
+                tr=trade_sim(f1,i+1,side,entry,dist,hz,fee,slip_bps,capital,risk_pct,leverage)
+                if tr:
+                    tr.update({'mode':mode,'symbol':symbol,'score':sc,'setup':setup}); trades.append(tr); next_free[hz]=tr['exit_time']+60000
+    return trades
+
+def summarize(trades, initial_capital=1000):
+    if not trades:return {'trades':0,'win_rate_pct':0,'net_pnl_usdt':0,'profit_factor':None,'expectancy_usdt':0,'max_drawdown_pct':0}
+    x=pd.DataFrame(trades).sort_values('entry_time'); p=x.pnl.astype(float); wins=p[p>0].sum(); losses=-p[p<0].sum()
+    eq=initial_capital+p.cumsum(); dd=(eq/eq.cummax()-1)*100
+    return {'trades':int(len(x)),'win_rate_pct':round(float((p>0).mean()*100),2),'net_pnl_usdt':round(float(p.sum()),2),'profit_factor':round(float(wins/losses),3) if losses else None,'expectancy_usdt':round(float(p.mean()),3),'max_drawdown_pct':round(float(dd.min()),2)}
+
+def main():
+    ap=argparse.ArgumentParser(); ap.add_argument('--days',type=int,default=180); ap.add_argument('--symbols',default='BTCUSDT,ETHUSDT,SOLUSDT'); ap.add_argument('--capital',type=float,default=1000); ap.add_argument('--risk-pct',type=float,default=.5); ap.add_argument('--leverage',type=float,default=3); ap.add_argument('--spot-fee',type=float,default=.001); ap.add_argument('--futures-fee',type=float,default=.0005); ap.add_argument('--slippage-bps',type=float,default=2); ap.add_argument('--assumed-spread-bps',type=float,default=8); ap.add_argument('--cache-dir',default='historical_data'); ap.add_argument('--out',default='backtest_results'); a=ap.parse_args()
+    os.makedirs(a.out,exist_ok=True); alltr=[]
+    for mode in ['Spot','Futures']:
+        for sym in [z.strip().upper() for z in a.symbols.split(',') if z.strip()]:
+            print(f'Fetching {mode} {sym} {a.days} days of 1m candles...')
+            raw=fetch_1m(mode,sym,a.days,a.cache_dir)
+            print(f'  {len(raw):,} candles: {datetime.fromtimestamp(raw.open_time.iloc[0]/1000,timezone.utc)} to {datetime.fromtimestamp(raw.open_time.iloc[-1]/1000,timezone.utc)}')
+            fee=a.spot_fee if mode=='Spot' else a.futures_fee
+            trades=run_one(mode,sym,raw,fee,a.slippage_bps+a.assumed_spread_bps/2,a.capital,a.risk_pct,a.leverage); alltr.extend(trades)
+            print(f'  Trades generated: {len(trades)}')
+    df=pd.DataFrame(alltr)
+    if not df.empty:
+        df.to_csv(os.path.join(a.out,'trades.csv'),index=False)
+        summaries=[]
+        for (mode,hz),g in df.groupby(['mode','horizon']): summaries.append({'mode':mode,'strategy':hz,**summarize(g.to_dict('records'),a.capital*g.symbol.nunique())})
+        for (mode,hz,sym),g in df.groupby(['mode','horizon','symbol']): summaries.append({'mode':mode,'strategy':hz,'symbol':sym,**summarize(g.to_dict('records'),a.capital)})
+        report=pd.DataFrame(summaries); report.to_csv(os.path.join(a.out,'summary.csv'),index=False)
+        print('\nSUMMARY\n'+report.to_string(index=False))
+    else:
+        print('No qualifying trades were found. Review data coverage and signal thresholds.')
+    meta={'period_days':a.days,'symbols':a.symbols,'capital_per_symbol_strategy':a.capital,'risk_pct':a.risk_pct,'leverage_cap':a.leverage,'spot_fee_per_side':a.spot_fee,'futures_fee_per_side':a.futures_fee,'slippage_bps_each_side':a.slippage_bps,'assumed_spread_bps_round_trip_quote':a.assumed_spread_bps,'effective_adverse_execution_bps_each_side':a.slippage_bps+a.assumed_spread_bps/2,'historical_spread':'Not available in public OHLCV; the v4 spread gate is approximated with the configured assumed spread.','notes':['Public Binance candles only; historical bid/ask spread is unavailable.','Funding payments and liquidation mechanics are not included.','Intrabar stop is assumed to execute before target if both are touched in one 1m candle.','Independent starting capital per symbol/strategy; aggregate results are not a single shared-wallet simulation.','Strategy rules mirror v4 signal logic; next-minute open entry avoids same-candle lookahead.']}
+    with open(os.path.join(a.out,'assumptions.json'),'w') as f: json.dump(meta,f,indent=2)
+    print(f"\nSaved outputs to {a.out}/")
+if __name__=='__main__': main()

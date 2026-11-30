@@ -1,0 +1,243 @@
+from __future__ import annotations
+import os, threading, subprocess, sys, json, time, base64
+from pathlib import Path
+from typing import Optional
+import numpy as np
+import pandas as pd
+import requests
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+ROOT=Path(__file__).resolve().parent
+STATIC=ROOT/'static'
+DATA=ROOT/'data'; DATA.mkdir(exist_ok=True)
+FUT='https://fapi.binance.com'; SPOT='https://api.binance.com'
+S=requests.Session(); S.headers['User-Agent']='ReadOnly-Binance-Mobile-Scanner/1.0'
+app=FastAPI(title='Binance Read-only Scanner', version='1.0.0')
+app.mount('/static',StaticFiles(directory=STATIC),name='static')
+BACKTEST={'running':False,'done':False,'error':None,'log':'','started':None}
+
+class ScanRequest(BaseModel):
+    mode:str='Futures'
+    symbols:list[str]=Field(default_factory=lambda:['BTCUSDT','ETHUSDT','SOLUSDT'])
+    min_score:int=70
+    capital:float=1000
+    risk_pct:float=.5
+    leverage:int=3
+
+def fetch_json(url,params=None,timeout=12):
+    r=S.get(url,params=params,timeout=timeout); r.raise_for_status(); return r.json()
+
+def candles(mode,symbol,interval,limit):
+    base=FUT if mode=='Futures' else SPOT
+    path='/fapi/v1/klines' if mode=='Futures' else '/api/v3/klines'
+    raw=fetch_json(base+path,{'symbol':symbol,'interval':interval,'limit':limit})
+    cols=['open_time','open','high','low','close','volume','close_time','quote_volume','trades','taker_buy_base','taker_buy_quote','ignore']
+    f=pd.DataFrame(raw,columns=cols)
+    for c in ['open','high','low','close','volume','quote_volume','taker_buy_base']:
+        f[c]=pd.to_numeric(f[c],errors='coerce')
+    return f.iloc[:-1].reset_index(drop=True)
+
+def ema(s,n): return s.ewm(span=n,adjust=False).mean()
+def rsi(s,n=14):
+    d=s.diff(); u=d.clip(lower=0).ewm(alpha=1/n,adjust=False).mean(); dn=(-d.clip(upper=0)).ewm(alpha=1/n,adjust=False).mean()
+    return 100-100/(1+u/dn.replace(0,np.nan))
+def enrich(f):
+    f=f.copy(); c=f.close
+    for n in (9,20,50,200): f[f'ema{n}']=ema(c,n)
+    f['rsi7']=rsi(c,7); f['rsi14']=rsi(c,14)
+    f['vol_x']=f.volume/f.volume.rolling(20).mean().shift(1).replace(0,np.nan)
+    tr=pd.concat([f.high-f.low,(f.high-c.shift()).abs(),(f.low-c.shift()).abs()],axis=1).max(axis=1)
+    f['atr']=tr.ewm(alpha=1/14,adjust=False).mean()
+    f['buy_ratio']=f.taker_buy_base/f.volume.replace(0,np.nan)
+    dates=pd.to_datetime(f.open_time,unit='ms',utc=True).dt.strftime('%Y-%m-%d')
+    typ=(f.high+f.low+c)/3
+    f['vwap']=(typ*f.volume).groupby(dates).cumsum()/f.volume.groupby(dates).cumsum().replace(0,np.nan)
+    up=f.high.diff(); down=-f.low.diff(); pdm=up.where((up>down)&(up>0),0.0); mdm=down.where((down>up)&(down>0),0.0)
+    atr=tr.ewm(alpha=1/14,adjust=False).mean().replace(0,np.nan)
+    pdi=100*pdm.ewm(alpha=1/14,adjust=False).mean()/atr; mdi=100*mdm.ewm(alpha=1/14,adjust=False).mean()/atr
+    dx=100*(pdi-mdi).abs()/(pdi+mdi).replace(0,np.nan); f['adx']=dx.ewm(alpha=1/14,adjust=False).mean()
+    f['prior_high20']=f.high.rolling(20).max().shift(1); f['prior_low20']=f.low.rolling(20).min().shift(1)
+    f['prior_high5']=f.high.rolling(5).max().shift(1); f['prior_low5']=f.low.rolling(5).min().shift(1)
+    return f
+
+def aligned(r,side): return bool(r.close>r.ema20>r.ema50) if side=='LONG' else bool(r.close<r.ema20<r.ema50)
+def setup(f,side):
+    if len(f)<25:return 'No clean setup',False
+    c,p=f.iloc[-1],f.iloc[-2]
+    if side=='LONG':
+        pull=c.low<=c.ema20*1.003 and c.close>c.ema20 and c.close>c.open
+        vw=p.close<=p.vwap and c.close>c.vwap and c.close>c.ema9
+        br=c.close>c.prior_high20 and c.vol_x>=1.35
+    else:
+        pull=c.high>=c.ema20*.997 and c.close<c.ema20 and c.close<c.open
+        vw=p.close>=p.vwap and c.close<c.vwap and c.close<c.ema9
+        br=c.close<c.prior_low20 and c.vol_x>=1.35
+    if br:return 'Range breakout + relative volume',True
+    if vw:return 'VWAP reclaim / loss',True
+    if pull:return 'EMA20 pullback rejection',True
+    return 'No clean setup',False
+def trigger(f,side,scalp=False):
+    if len(f)<8:return False
+    c,p=f.iloc[-1],f.iloc[-2]
+    if side=='LONG':
+        structure=c.close>c.ema9>c.ema20; momentum=48<=c.rsi7<=(78 if scalp else 76)
+        edge=pd.notna(c.prior_high5) and c.close>c.prior_high5; reclaim=p.close<=p.ema9 and c.close>c.ema9; flow=c.buy_ratio>=.5
+    else:
+        structure=c.close<c.ema9<c.ema20; momentum=(22 if scalp else 24)<=c.rsi7<=52
+        edge=pd.notna(c.prior_low5) and c.close<c.prior_low5; reclaim=p.close>=p.ema9 and c.close<p.ema9; flow=c.buy_ratio<=.5
+    return bool(structure and momentum and flow and (edge or reclaim))
+def scan_one(mode,symbol,req):
+    try:
+        fs={tf:enrich(candles(mode,symbol,tf,lim)) for tf,lim in [('1d',220),('4h',120),('1h',120),('15m',150),('5m',300),('1m',150)]}
+        if min(map(len,fs.values()))<30:return []
+        d,h4,h1,m15,m5,m1=[fs[k].iloc[-1] for k in ['1d','4h','1h','15m','5m','1m']]
+        sides=['LONG'] if mode=='Spot' else ['LONG','SHORT']; out=[]
+        try:
+            book=fetch_json((FUT if mode=='Futures' else SPOT)+('/fapi/v1/ticker/bookTicker' if mode=='Futures' else '/api/v3/ticker/bookTicker'),{'symbol':symbol})
+            bid,ask=float(book['bidPrice']),float(book['askPrice']); spread=(ask-bid)/((ask+bid)/2)*10000
+        except Exception: spread=None
+        tick=fetch_json((FUT if mode=='Futures' else SPOT)+('/fapi/v1/ticker/24hr' if mode=='Futures' else '/api/v3/ticker/24hr'),{'symbol':symbol})
+        funding=None
+        if mode=='Futures':
+            try: funding=float(fetch_json(FUT+'/fapi/v1/premiumIndex',{'symbol':symbol})['lastFundingRate'])*100
+            except Exception: pass
+        for side in sides:
+            tr={k:aligned(v,side) for k,v in [('1D',d),('4H',h4),('1H',h1),('15M',m15),('5M',m5)]}
+            s_i,ok_i=setup(fs['15m'],side); t_i=trigger(fs['5m'],side,False)
+            flow5=m5.buy_ratio>=.53 if side=='LONG' else m5.buy_ratio<=.47
+            si=8*tr['1D']+20*tr['4H']+20*tr['1H']+15*tr['15M']+12*ok_i+10*t_i+5*(pd.notna(m5.vol_x) and m5.vol_x>=1.25)+5*flow5+5*(pd.notna(m15.adx) and m15.adx>=18)
+            s_s,ok_s=setup(fs['5m'],side); t_s=trigger(fs['1m'],side,True)
+            flow1=m1.buy_ratio>=.52 if side=='LONG' else m1.buy_ratio<=.48
+            ss=10*tr['1H']+15*tr['15M']+20*tr['5M']+15*ok_s+20*t_s+5*(pd.notna(m1.vol_x) and m1.vol_x>=1.15)+5*flow1+(10 if spread is not None and spread<=8 else 6 if spread is not None and spread<=15 else 2 if spread is not None and spread<=25 else 0)
+            if mode=='Futures' and funding is not None:
+                if (side=='LONG' and funding>=.06) or (side=='SHORT' and funding<=-.06): si-=5; ss-=4
+            for horizon,score,stxt,trig,entry,stopdist in [('Intraday',si,s_i,t_i,float(m5.close),1.5*float(m15.atr)),('Scalping',ss,s_s,t_s,float(m1.close),max(1.45*float(m1.atr),.5*float(m5.atr)))]:
+                score=int(max(0,min(100,score))); floor=req.min_score+(5 if horizon=='Scalping' else 0)
+                qualified=score>=floor and trig and stxt!='No clean setup' and (horizon!='Scalping' or (spread is not None and spread<=15))
+                dist=max(stopdist,entry*(.0008 if horizon=='Scalping' else .0015)); risk=req.capital*req.risk_pct/100
+                qty=risk/dist if dist>0 else 0; qty=min(qty,req.capital*(req.leverage if mode=='Futures' else 1)/entry)
+                direction=1 if side=='LONG' else -1
+                out.append({'mode':mode,'symbol':symbol,'side':side,'horizon':horizon,'score':score,'grade':'A' if score>=85 else 'B' if score>=75 else 'C' if score>=65 else '—','status':'ENTRY TRIGGER' if qualified else 'SETUP FORMING' if score>=floor-12 and stxt!='No clean setup' else 'WAIT','qualified':bool(qualified),'setup':stxt,'entry':entry,'stop':entry-direction*dist,'target1':entry+direction*dist,'target2':entry+direction*dist*(1.8 if horizon=='Scalping' else 2),'qty_est':qty,'notional_est':qty*entry,'24h_change_pct':float(tick.get('priceChangePercent',0)),'24h_quote_volume_m':float(tick.get('quoteVolume',0))/1e6,'spread_bps':spread,'funding_pct':funding,'updated_at':int(time.time()*1000)})
+        return out
+    except Exception as e:
+        return [{'mode':mode,'symbol':symbol,'error':str(e)}]
+
+@app.get('/',response_class=HTMLResponse)
+def home(): return (STATIC/'index.html').read_text()
+@app.get('/manifest.webmanifest')
+def manifest(): return FileResponse(STATIC/'manifest.webmanifest',media_type='application/manifest+json')
+@app.get('/sw.js')
+def sw(): return FileResponse(STATIC/'sw.js',media_type='application/javascript')
+@app.get('/health')
+def health(): return {'status':'ok','read_only':True}
+@app.post('/api/scan')
+def api_scan(req:ScanRequest):
+    if req.mode not in ('Spot','Futures'): raise HTTPException(400,'mode must be Spot or Futures')
+    symbols=[s.strip().upper() for s in req.symbols if s.strip()]
+    if not symbols or len(symbols)>15: raise HTTPException(400,'Provide 1–15 symbols')
+    if any(not s.endswith('USDT') or not s.replace('USDT','').isalnum() for s in symbols): raise HTTPException(400,'Only USDT pairs are supported')
+    result=[]
+    for sym in symbols: result.extend(scan_one(req.mode,sym,req))
+    return {'mode':req.mode,'signals':result,'generated_at':int(time.time()*1000),'read_only':True}
+
+@app.post('/api/backtest/start')
+def start_backtest(payload:dict):
+    if BACKTEST['running']: raise HTTPException(409,'A backtest is already running')
+    days=int(payload.get('days',180)); symbols=','.join(payload.get('symbols',['BTCUSDT','ETHUSDT','SOLUSDT']))
+    if days<30 or days>365: raise HTTPException(400,'days must be between 30 and 365')
+    BACKTEST.update(running=True,done=False,error=None,log='',started=int(time.time()))
+    def worker():
+        try:
+            cmd=[sys.executable,str(ROOT/'backtest_180d.py'),'--days',str(days),'--symbols',symbols,'--out',str(DATA/'backtest_results'),'--cache-dir',str(DATA/'historical_data')]
+            p=subprocess.Popen(cmd,cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+            lines=[]
+            for line in p.stdout:
+                lines.append(line.rstrip()); BACKTEST['log']='\n'.join(lines[-80:])
+            code=p.wait()
+            if code: BACKTEST['error']=f'Backtest exited with code {code}'
+        except Exception as e: BACKTEST['error']=str(e)
+        BACKTEST['running']=False; BACKTEST['done']=True
+    threading.Thread(target=worker,daemon=True).start()
+    return {'started':True,'days':days,'symbols':symbols.split(',')}
+@app.get('/api/backtest/status')
+def backtest_status(): return BACKTEST
+@app.get('/api/backtest/summary')
+def backtest_summary():
+    p=DATA/'backtest_results'/'summary.csv'
+    if not p.exists(): return {'available':False}
+    return {'available':True,'rows':pd.read_csv(p).replace({np.nan:None}).to_dict(orient='records')}
+@app.get('/api/backtest/trades')
+def backtest_trades():
+    p=DATA/'backtest_results'/'trades.csv'
+    if not p.exists(): return {'available':False,'rows':[]}
+    df=pd.read_csv(p).tail(500)
+    return {'available':True,'rows':df.replace({np.nan:None}).to_dict(orient='records')}
+
+# Cloud-side read-only monitor. It keeps evaluating the default watchlist even when
+# the user's phone/browser is closed; browser notifications are delivered when the
+# installed PWA is open/active and has permission.
+ALERTS=[]
+ALERT_SEEN={}
+PUSH_FILE=DATA/'push_subscriptions.json'
+def load_subscriptions():
+    try: return json.loads(PUSH_FILE.read_text())
+    except Exception: return []
+def save_subscriptions(items): PUSH_FILE.write_text(json.dumps(items))
+def send_web_push(alert):
+    private=os.getenv('VAPID_PRIVATE_KEY'); private=private.replace('\\n','\n') if private else None; subject=os.getenv('VAPID_SUBJECT','mailto:admin@example.com')
+    if not private: return
+    try:
+        from pywebpush import webpush, WebPushException
+        subs=load_subscriptions(); keep=[]
+        for sub in subs:
+            try:
+                webpush(subscription_info=sub,data=json.dumps({'title':alert['title'],'body':alert['body'],'url':'/'}),vapid_private_key=private,vapid_claims={'sub':subject})
+                keep.append(sub)
+            except Exception as e:
+                # Drop expired subscriptions (410/404); retain temporary failures.
+                status=getattr(getattr(e,'response',None),'status_code',None)
+                if status not in (404,410): keep.append(sub)
+        save_subscriptions(keep)
+    except Exception as e: MONITOR['last_error']='Push delivery: '+str(e)
+MONITOR={'enabled':True,'last_run':None,'last_error':None}
+def monitor_loop():
+    while True:
+        try:
+            for mode in ('Futures','Spot'):
+                req=ScanRequest(mode=mode,symbols=['BTCUSDT','ETHUSDT','SOLUSDT'],min_score=70,capital=1000,risk_pct=.5,leverage=3)
+                for symbol in req.symbols:
+                    for sig in scan_one(mode,symbol,req):
+                        if sig.get('qualified'):
+                            key=f"{mode}:{symbol}:{sig['horizon']}:{sig['side']}"
+                            now=time.time()
+                            if now-ALERT_SEEN.get(key,0)>900:
+                                ALERT_SEEN[key]=now
+                                alert={'id':int(now*1000),'created_at':int(now*1000),'title':f"{symbol} {sig['side']} · {sig['horizon']}",'body':f"Qualified score {sig['score']}/100 · {sig['setup']}",'signal':sig}
+                                ALERTS.insert(0,alert)
+                                send_web_push(alert)
+            del ALERTS[100:]
+            MONITOR['last_run']=int(time.time()*1000); MONITOR['last_error']=None
+        except Exception as e: MONITOR['last_error']=str(e)
+        time.sleep(60)
+
+@app.on_event('startup')
+def start_cloud_monitor():
+    if not any(t.name=='binance-cloud-monitor' for t in threading.enumerate()):
+        threading.Thread(target=monitor_loop,name='binance-cloud-monitor',daemon=True).start()
+
+@app.get('/api/alerts')
+def get_alerts(): return {'monitor':MONITOR,'alerts':ALERTS[:50]}
+
+@app.get('/api/push/public-key')
+def push_public_key(): return {'publicKey':os.getenv('VAPID_PUBLIC_KEY')}
+
+@app.post('/api/push/subscribe')
+def push_subscribe(subscription:dict):
+    if not subscription.get('endpoint') or not subscription.get('keys'): raise HTTPException(400,'Invalid push subscription')
+    items=load_subscriptions()
+    if not any(x.get('endpoint')==subscription['endpoint'] for x in items): items.append(subscription)
+    save_subscriptions(items)
+    return {'saved':True,'count':len(items)}
