@@ -49,7 +49,7 @@ def universe(mode: str, quote: str):
         pairs = [x["symbol"] for x in data.get("symbols", [])
                  if x.get("status") == "TRADING" and x.get("quoteAsset") == quote
                  and x.get("isSpotTradingAllowed", True)
-                 and (x.get("permissions") is None or "SPOT" in x.get("permissions", []))
+                 and (not x.get("permissions") or "SPOT" in x.get("permissions", []))
                  and not any(x.get("baseAsset","").endswith(s) for s in ("UP","DOWN","BULL","BEAR"))]
     else:
         data = get_json(FUT + "/fapi/v1/exchangeInfo")
@@ -201,7 +201,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 score=max(0,min(100,score + round((agree/len(higher)-.5)*10)))
             dist=max(1.35*atr,entry*.0008)
             d=1 if side in ("BUY","LONG") else -1
-            stop=entry-d*dist; tp1=entry+d*dist*1.5; tp2=entry+d*dist*2.5
+            stop=entry-d*dist; tp1=entry+d*dist*2; tp2=entry+d*dist*4
             risk_cash=max(0,capital*risk_pct/100)
             qty=risk_cash/dist if dist>0 else 0
             max_notional=capital*(leverage if mode=="Futures" else 1)
@@ -227,7 +227,8 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 "change_1h_pct":(float(frames["1h"].iloc[-1].close)/float(frames["1h"].iloc[-2].close)-1)*100 if frames.get("1h") is not None else None,
                 "change_4h_pct":(float(frames["4h"].iloc[-1].close)/float(frames["4h"].iloc[-2].close)-1)*100 if frames.get("4h") is not None else None,
                 "change_24h_pct":ch24,"quote_volume_24h":qvol,"spread_bps":spread,
-                "funding_pct":premium_rate,"mark_price":mark,"index_price":index,"basis_pct":basis,
+                "funding_pct":premium_rate,"next_funding_time":premium.get("nextFundingTime") if premium else None,"mark_price":mark,"index_price":index,"basis_pct":basis,
+                "taker_buy_ratio":float(last.buyratio) if pd.notna(last.buyratio) else None,"rsi":float(last.rsi) if pd.notna(last.rsi) else None,"adx":float(last.adx) if pd.notna(last.adx) else None,"atr_pct":float(last.atr)/entry*100 if entry else None,
                 "open_interest":None,"open_interest_notional":None,"updated_at":int(time.time()*1000)
             })
     return out
