@@ -230,7 +230,7 @@ def score_side(f: pd.DataFrame, side: str):
     avwap_low=c.get("avwap_swing_low", np.nan)
     avwap_high=c.get("avwap_swing_high", np.nan)
     avwap=float(avwap_low) if long and pd.notna(avwap_low) else float(avwap_high) if pd.notna(avwap_high) else np.nan
-    anchored_vwap_pts=(15 if np.isfinite(avwap) and ((c.low<=avwap*1.003 and c.close>avwap) if long else (c.high>=avwap*.997 and c.close<avwap)) else 0)+(5 if trend else 0)+(5 if vol>=1.1 else 0)
+    anchored_vwap_pts=((15 if ((c.low<=avwap*1.003 and c.close>avwap) if long else (c.high>=avwap*.997 and c.close<avwap)) else 0)+(5 if trend else 0)+(5 if vol>=1.1 else 0)) if np.isfinite(avwap) else 0
 
     # Opening-range proxy: first 30 minutes of UTC day, only used after the range has formed.
     utc_day=pd.to_datetime(f.time,unit="ms",utc=True).dt.floor("D")
