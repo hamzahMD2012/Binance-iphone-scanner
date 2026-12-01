@@ -1,0 +1,30 @@
+name: Validate scanner
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install runtime dependencies
+        run: python -m pip install fastapi uvicorn pandas numpy requests pydantic
+      - name: Compile backend modules
+        run: python -m py_compile app.py scanner_engine.py scanner_additions.py
+      - name: Import application
+        run: python -c "import app, scanner_engine; print('scanner imports OK')"
+      - name: Validate browser JavaScript syntax
+        run: |
+          python - <<'PY'
+          import re
+          html = open("static/index.html", encoding="utf-8").read()
+          scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.S)
+          assert scripts, "No inline application script found"
+          open("/tmp/scanner-ui.js", "w", encoding="utf-8").write(scripts[-1])
+          PY
+          node --check /tmp/scanner-ui.js
