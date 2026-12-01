@@ -15,8 +15,8 @@ ROOT=Path(__file__).resolve().parent
 STATIC=ROOT/'static'
 DATA=ROOT/'data'; DATA.mkdir(exist_ok=True)
 FUT='https://fapi.binance.com'; SPOT='https://api.binance.com'
-S=requests.Session(); S.headers['User-Agent']='ReadOnly-Binance-Mobile-Scanner/1.0'
-app=FastAPI(title='Binance Read-only Scanner', version='1.0.0')
+S=requests.Session(); S.headers['User-Agent']='ReadOnly-Binance-Mobile-Scanner/1.1'
+app=FastAPI(title='Binance Read-only Scanner', version='1.1.0')
 app.mount('/static',StaticFiles(directory=STATIC),name='static')
 BACKTEST={'running':False,'done':False,'error':None,'log':'','started':None}
 
