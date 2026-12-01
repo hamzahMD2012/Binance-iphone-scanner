@@ -338,7 +338,7 @@ def send_web_push(alert):
                 if status not in (404,410): keep.append(sub)
         save_subscriptions(keep)
     except Exception as e: MONITOR['last_error']='Push delivery: '+str(e)
-MONITOR={'enabled':True,'last_run':None,'last_error':None}
+MONITOR={'enabled':False,'last_run':None,'last_error':None}
 def monitor_loop():
     while True:
         try:
@@ -361,8 +361,8 @@ def monitor_loop():
 
 @app.on_event('startup')
 def start_cloud_monitor():
-    if not any(t.name=='binance-cloud-monitor' for t in threading.enumerate()):
-        threading.Thread(target=monitor_loop,name='binance-cloud-monitor',daemon=True).start()
+    # Disabled in v2: the old fixed BTC/ETH/SOL loop competes with full-market scans.
+    return
 
 @app.get('/api/alerts')
 def get_alerts(): return {'monitor':MONITOR,'alerts':ALERTS[:50]}
