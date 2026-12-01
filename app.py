@@ -192,6 +192,82 @@ def start_all_market_scan(payload: dict):
 def all_market_scan_status():
     with SCAN_ALL_LOCK: return dict(SCAN_ALL)
 
+
+
+# Version 2 all-market scanner API. Separate Spot and isolated-margin Futures analysis.
+import scanner_engine as intraday_engine
+V2_SCAN_STATE = {"running":False,"done":False,"error":None,"progress":0,"total":0,
+                 "mode":None,"quote_asset":None,"signals":[],"generated_at":None,
+                 "timeframes":[],"strategies":[]}
+V2_SCAN_LOCK = threading.Lock()
+V2_TICK_CACHE = {"at":0.0,"mode":None,"quote_asset":None,"prices":[]}
+
+@app.get("/api/v2/universe")
+def v2_universe(mode: str = "Spot", quote_asset: str = "USDT"):
+    try:
+        pairs=intraday_engine.universe(mode,quote_asset)
+        return {"mode":mode,"quote_asset":quote_asset.upper(),"count":len(pairs),"symbols":pairs}
+    except ValueError as e: raise HTTPException(400,str(e))
+    except Exception as e: raise HTTPException(502,f"Binance symbol discovery failed: {e}")
+
+@app.post("/api/v2/scan/start")
+def v2_scan_start(payload: dict):
+    mode=str(payload.get("mode","Spot")).title()
+    quote=str(payload.get("quote_asset","USDT")).upper()
+    tfs=list(dict.fromkeys(str(x) for x in payload.get("timeframes",["1m","5m","15m","1h","4h"])))
+    strategies=list(dict.fromkeys(str(x) for x in payload.get("strategies",list(intraday_engine.STRATEGIES))))
+    if mode not in ("Spot","Futures"): raise HTTPException(400,"Choose Spot or Futures")
+    if quote not in intraday_engine.QUOTES: raise HTTPException(400,"Quote asset must be USDT, USDC, or USD")
+    if mode=="Futures" and quote=="USD": raise HTTPException(400,"USD coin-margined delivery/perpetual contracts are not supported in this USD-M isolated scanner. Choose USDT or USDC.")
+    if not tfs or any(x not in intraday_engine.TIMEFRAMES for x in tfs): raise HTTPException(400,"Choose one or more supported candle timeframes. 1-second is live ticker refresh, not a candle.")
+    if not strategies or any(x not in intraday_engine.STRATEGIES for x in strategies): raise HTTPException(400,"Choose at least one valid scoring setup")
+    min_score=max(0,min(100,int(payload.get("min_score",65))))
+    capital=max(1.0,float(payload.get("capital",1000)))
+    risk_pct=max(.05,min(2.0,float(payload.get("risk_pct",.5))))
+    leverage=max(1,min(50,int(payload.get("leverage",3))))
+    with V2_SCAN_LOCK:
+        if V2_SCAN_STATE["running"]: raise HTTPException(409,"A full-market scan is already running")
+        V2_SCAN_STATE.update(running=True,done=False,error=None,progress=0,total=0,
+          mode=mode,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies)
+    def progress(done,total,rows):
+        with V2_SCAN_LOCK:
+            V2_SCAN_STATE["progress"]=done
+            V2_SCAN_STATE["total"]=total
+            V2_SCAN_STATE["signals"]=sorted([x for x in rows if not x.get("error")],
+                key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)[:2500]
+    def worker():
+        try:
+            result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress)
+            with V2_SCAN_LOCK:
+                V2_SCAN_STATE["signals"]=result["signals"]
+                V2_SCAN_STATE["total"]=result["total_pairs"]
+                V2_SCAN_STATE["progress"]=result["processed"]
+                V2_SCAN_STATE["generated_at"]=result["generated_at"]
+        except Exception as e:
+            with V2_SCAN_LOCK: V2_SCAN_STATE["error"]=str(e)
+        finally:
+            with V2_SCAN_LOCK: V2_SCAN_STATE["running"]=False; V2_SCAN_STATE["done"]=True
+    threading.Thread(target=worker,name="binance-v2-full-market",daemon=True).start()
+    return {"started":True,"mode":mode,"quote_asset":quote,"timeframes":tfs,
+            "strategies":strategies,"message":"Scanning the full active Binance market universe in the background."}
+
+@app.get("/api/v2/scan/status")
+def v2_scan_status():
+    with V2_SCAN_LOCK: return dict(V2_SCAN_STATE)
+
+@app.get("/api/v2/tick")
+def v2_live_tick(mode: str = "Spot", quote_asset: str = "USDT"):
+    now=time.monotonic()
+    if V2_TICK_CACHE["mode"]==mode and V2_TICK_CACHE["quote_asset"]==quote_asset and now-V2_TICK_CACHE["at"]<.8:
+        return {"mode":mode,"quote_asset":quote_asset,"prices":V2_TICK_CACHE["prices"],"cached":True}
+    try:
+        pairs=set(intraday_engine.universe(mode,quote_asset))
+        prices=[x for x in intraday_engine.live_prices(mode) if x.get("symbol") in pairs]
+        V2_TICK_CACHE.update(at=now,mode=mode,quote_asset=quote_asset,prices=prices)
+        return {"mode":mode,"quote_asset":quote_asset,"prices":prices,"cached":False}
+    except Exception as e: raise HTTPException(502,f"Live price refresh failed: {e}")
+
+
 @app.post('/api/scan')
 def api_scan(req:ScanRequest):
     if req.mode not in ('Spot','Futures'): raise HTTPException(400,'mode must be Spot or Futures')
