@@ -378,7 +378,14 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 parts["oi_flush_reversal"]=25.0 if oi_flush else 0.0
             selected=[k for k in strategies if k in STRATEGIES]
             if not selected: continue
-            score=round(sum(parts[k] for k in selected)/(25*len(selected))*100)
+            # Score the best active playbook first; other selected playbooks add
+            # confluence only when they independently produce evidence. This avoids
+            # diluting a valid setup merely because the user enabled more strategies.
+            active_scores=sorted((float(parts[k]) for k in selected),reverse=True)
+            best=active_scores[0] if active_scores else 0.0
+            second=active_scores[1] if len(active_scores)>1 else 0.0
+            third=active_scores[2] if len(active_scores)>2 else 0.0
+            score=round((0.70*best+0.20*second+0.10*third)/25*100)
             # Multi-timeframe agreement adds a modest confluence adjustment, not a strategy label.
             higher=[frames[x].iloc[-1] for x in ("15m","1h","4h") if x in frames and x != tf and frames[x] is not None]
             if higher:
