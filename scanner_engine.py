@@ -225,7 +225,11 @@ def score_side(f: pd.DataFrame, side: str):
     range_fade = bool(c.high >= upper and c.close < upper and c.close < c.open) if not long else bool(c.low <= lower and c.close > lower and c.close > c.open)
     range_reversion_pts = (15 if range_fade and pd.notna(c.adx) and c.adx < 20 else 0) + (5 if pd.notna(c.adx) and c.adx < 18 else 0) + (5 if vol >= 1.1 else 0)
 
-    avwap=float(c.avwap_swing_low) if long and pd.notna(c.avwap_swing_low) else float(c.avwap_swing_high) if pd.notna(c.avwap_swing_high) else np.nan
+    # Anchored-VWAP columns are populated only when that strategy is selected.
+    # Unit tests and scans without it must remain valid and score it as unavailable.
+    avwap_low=c.get("avwap_swing_low", np.nan)
+    avwap_high=c.get("avwap_swing_high", np.nan)
+    avwap=float(avwap_low) if long and pd.notna(avwap_low) else float(avwap_high) if pd.notna(avwap_high) else np.nan
     anchored_vwap_pts=(15 if np.isfinite(avwap) and ((c.low<=avwap*1.003 and c.close>avwap) if long else (c.high>=avwap*.997 and c.close<avwap)) else 0)+(5 if trend else 0)+(5 if vol>=1.1 else 0)
 
     # Opening-range proxy: first 30 minutes of UTC day, only used after the range has formed.
