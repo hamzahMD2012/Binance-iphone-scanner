@@ -169,7 +169,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
     for tf in needed:
         if tf == "1s": continue
         frames[tf]=candles(mode,symbol,tf)
-    sides=["BUY"] if mode=="Spot" else ["LONG","SHORT"]
+    sides=["BUY","SELL"] if mode=="Spot" else ["LONG","SHORT"]
     try:
         bid=float(book.get("bidPrice",0)); ask=float(book.get("askPrice",0))
         spread=(ask-bid)/((ask+bid)/2)*10000 if bid>0 and ask>0 else None
