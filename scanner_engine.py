@@ -277,7 +277,7 @@ def score_side(f: pd.DataFrame, side: str):
     equal_level_sweep_pts=(15 if equal_sweep else 0)+(5 if vol>=1.15 else 0)+(5 if displacement else 0)
 
     # Rolling CVD divergence: price makes a fresh 20-bar extreme without confirming CVD.
-    cvd=f.cvd
+    cvd=f["cvd"] if "cvd" in f.columns else pd.Series(np.zeros(len(f)),index=f.index)
     cvd_div=bool((c.low<=f.low.iloc[-21:-1].min() and c.cvd>cvd.iloc[-21:-1].min()) if long else (c.high>=f.high.iloc[-21:-1].max() and c.cvd<cvd.iloc[-21:-1].max()))
     cvd_divergence_pts=(15 if cvd_div else 0)+(5 if vol>=1.1 else 0)+(5 if (c.close>c.open if long else c.close<c.open) else 0)
 
@@ -302,7 +302,7 @@ def score_side(f: pd.DataFrame, side: str):
 
     # Absorption/exhaustion proxy: high relative volume, small real body, wick rejection and opposing delta.
     body_ratio=abs(float(c.close-c.open))/max(float(c.high-c.low),1e-12)
-    delta=float(c.delta_base) if pd.notna(c.delta_base) else 0
+    delta=float(c.get("delta_base",0)) if pd.notna(c.get("delta_base",0)) else 0
     absorption=bool(vol>=1.5 and body_ratio<=.35 and ((c.close>c.open and delta<0) if long else (c.close<c.open and delta>0)))
     absorption_exhaustion_pts=(15 if absorption else 0)+(5 if (c.close>c.ema20 if long else c.close<c.ema20) else 0)+(5 if pd.notna(c.adx) and c.adx<30 else 0)
 
