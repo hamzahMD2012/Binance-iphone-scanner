@@ -61,3 +61,12 @@ This build includes Web Push subscription and delivery support. To enable notifi
 4. The cloud monitor sends Web Push when a new qualified default-watchlist signal appears. Delivery depends on iOS notification settings and network availability.
 
 Without VAPID configuration, the in-app alert inbox and foreground notifications still work, but closed-app push delivery is unavailable.
+
+
+## Dynamic all-market refresh (v1.1)
+- Active Spot symbol discovery by USDT, USDC, or USD quote asset; active USDT-M perpetual Futures discovery by USDT.
+- Background all-market scan endpoint with live progress and conservative three-worker concurrency. Manual scans support up to 100 pairs; use Scan All Markets for the full universe.
+- Futures signals include funding rate and current open interest; signals include 1-hour and 4-hour candle changes alongside 24-hour ticker change.
+- Watchlist refresh interval is selectable from 1, 5, 15, or 60 seconds. This controls how often the app requests a scan; it does not create native 1-second Binance candles. Standard Binance kline intervals remain 1m and higher in this scanner.
+- Full-market scans take time and are subject to Binance public API rate limits. Do not run all-market scans on a one-second cadence.
+- Leverage choices from 1x to 50x are sizing assumptions only. The app remains read-only and never places orders or changes account leverage.
