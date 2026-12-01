@@ -13,25 +13,39 @@ QUOTES = {"USDT", "USDC", "USD"}
 TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h", "2h", "4h"}
 STRATEGIES = {"trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion", "anchored_vwap", "oi_price_confirmation", "funding_extreme_reversal", "opening_range_breakout", "rsi_reset_continuation", "bollinger_squeeze", "support_rejection", "volume_climax_reversal", "relative_volume_trend"}
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.0"})
+SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.1"})
 CACHE: dict[tuple[str,str], tuple[float,list[str]]] = {}
 CACHE_LOCK = threading.Lock()
 REQUEST_LOCK = threading.Lock()
 LAST_REQUEST = 0.0
+HTTP_CACHE: dict[tuple[str,str], tuple[float,Any]] = {}
+HTTP_CACHE_LOCK = threading.Lock()
+HTTP_CACHE_MAX = 6000
 
-def get_json(url: str, params: dict | None = None, timeout: int = 12):
+def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: float = 0):
     global LAST_REQUEST
-    # A small shared throttle keeps the full-universe worker from bursting the public API.
+    key=(url,repr(sorted((params or {}).items())))
+    now=time.monotonic()
+    if cache_ttl>0:
+        with HTTP_CACHE_LOCK:
+            hit=HTTP_CACHE.get(key)
+            if hit and now-hit[0]<cache_ttl: return hit[1]
+    # Smooth request rate instead of serializing every worker behind a long delay.
     with REQUEST_LOCK:
-        wait = 0.06 - (time.monotonic() - LAST_REQUEST)
+        wait = 0.025 - (time.monotonic() - LAST_REQUEST)
         if wait > 0: time.sleep(wait)
         LAST_REQUEST = time.monotonic()
-    r = SESSION.get(url, params=params, timeout=timeout)
-    if r.status_code in (418, 429):
-        time.sleep(2)
-        r = SESSION.get(url, params=params, timeout=timeout)
+    r=SESSION.get(url,params=params,timeout=timeout)
+    if r.status_code in (418,429):
+        time.sleep(1.5)
+        r=SESSION.get(url,params=params,timeout=timeout)
     r.raise_for_status()
-    return r.json()
+    data=r.json()
+    if cache_ttl>0:
+        with HTTP_CACHE_LOCK:
+            if len(HTTP_CACHE)>HTTP_CACHE_MAX: HTTP_CACHE.clear()
+            HTTP_CACHE[key]=(time.monotonic(),data)
+    return data
 
 def universe(mode: str, quote: str):
     mode, quote = mode.title(), quote.upper()
@@ -45,14 +59,14 @@ def universe(mode: str, quote: str):
         assets = ("USDT","USDC","USD") if mode == "Spot" else ("USDT","USDC")
         pairs = sorted(set(sym for asset in assets for sym in universe(mode,asset)))
     elif mode == "Spot":
-        data = get_json(SPOT + "/api/v3/exchangeInfo")
+        data = get_json(SPOT + "/api/v3/exchangeInfo", cache_ttl=300)
         pairs = [x["symbol"] for x in data.get("symbols", [])
                  if x.get("status") == "TRADING" and x.get("quoteAsset") == quote
                  and x.get("isSpotTradingAllowed", True)
                  and (not x.get("permissions") or "SPOT" in x.get("permissions", []))
                  and not any(x.get("baseAsset","").endswith(s) for s in ("UP","DOWN","BULL","BEAR"))]
     else:
-        data = get_json(FUT + "/fapi/v1/exchangeInfo")
+        data = get_json(FUT + "/fapi/v1/exchangeInfo", cache_ttl=300)
         pairs = [x["symbol"] for x in data.get("symbols", [])
                  if x.get("status") == "TRADING" and x.get("contractType") == "PERPETUAL"
                  and x.get("quoteAsset") == quote]
@@ -63,21 +77,21 @@ def universe(mode: str, quote: str):
 def snapshot(mode: str):
     base = FUT if mode == "Futures" else SPOT
     path = "/fapi/v1" if mode == "Futures" else "/api/v3"
-    tick = get_json(base + path + "/ticker/24hr")
-    book = get_json(base + path + "/ticker/bookTicker")
+    tick = get_json(base + path + "/ticker/24hr", cache_ttl=5)
+    book = get_json(base + path + "/ticker/bookTicker", cache_ttl=2)
     ticks = {x["symbol"]: x for x in tick}
     books = {x["symbol"]: x for x in book}
     premiums = {}
     if mode == "Futures":
         try:
-            premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex")}
+            premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex", cache_ttl=5)}
         except Exception:
             pass
     return ticks, books, premiums
 
 def candles(mode: str, symbol: str, tf: str):
     base, path = (FUT, "/fapi/v1/klines") if mode == "Futures" else (SPOT, "/api/v3/klines")
-    raw = get_json(base + path, {"symbol": symbol, "interval": tf, "limit": 120})
+    raw = get_json(base + path, {"symbol": symbol, "interval": tf, "limit": 100}, cache_ttl=12 if tf=="1m" else 35)
     if not raw or len(raw) < 55: return None
     cols = ["time","open","high","low","close","volume","close_time","quote_volume","trades","taker_base","taker_quote","ignore"]
     f = pd.DataFrame(raw, columns=cols)
@@ -353,11 +367,11 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     def work(sym):
         actual_quote=next((q for q in ("USDT","USDC","USD") if sym.endswith(q)),quote)
         oi_change=None; oi_value=None
-        if mode=="Futures":
+        if mode=="Futures" and ("oi_price_confirmation" in strategies):
             try:
-                oi=get_json(FUT+"/fapi/v1/openInterest",{"symbol":sym})
+                oi=get_json(FUT+"/fapi/v1/openInterest",{"symbol":sym},cache_ttl=20)
                 oi_value=float(oi.get("openInterest",0))
-                hist=get_json(FUT+"/futures/data/openInterestHist",{"symbol":sym,"period":"5m","limit":2})
+                hist=get_json(FUT+"/futures/data/openInterestHist",{"symbol":sym,"period":"5m","limit":2},cache_ttl=60)
                 if len(hist)>=2 and float(hist[-2].get("sumOpenInterest",0))>0:
                     oi_change=(float(hist[-1]["sumOpenInterest"])/float(hist[-2]["sumOpenInterest"])-1)*100
             except Exception:
@@ -369,7 +383,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 row["open_interest_notional"]=oi_value*float(row["mark_price"] or row["price"])
         return rows
     # Bounded workers + shared throttle; progress updates as every pair completes.
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=10) as pool:
         futures={pool.submit(work,s):s for s in candidates}
         done=0
         for future in as_completed(futures):
