@@ -95,6 +95,10 @@ def candles(mode: str, symbol: str, tf: str):
     day = pd.to_datetime(f.time,unit="ms",utc=True).dt.strftime("%Y-%m-%d")
     typ = (f.high+f.low+c)/3
     f["vwap"] = (typ*f.volume).groupby(day).cumsum()/f.volume.groupby(day).cumsum().replace(0,np.nan)
+    up_move=f.high.diff(); down_move=-f.low.diff(); pdm=up_move.where((up_move>down_move)&(up_move>0),0.0); mdm=down_move.where((down_move>up_move)&(down_move>0),0.0)
+    atr_safe=tr.ewm(alpha=1/14,adjust=False).mean().replace(0,np.nan)
+    pdi=100*pdm.ewm(alpha=1/14,adjust=False).mean()/atr_safe; mdi=100*mdm.ewm(alpha=1/14,adjust=False).mean()/atr_safe
+    dx=100*(pdi-mdi).abs()/(pdi+mdi).replace(0,np.nan); f["adx"]=dx.ewm(alpha=1/14,adjust=False).mean()
     f["prior_hi"] = f.high.rolling(20).max().shift(1)
     f["prior_lo"] = f.low.rolling(20).min().shift(1)
     f["swing_hi"] = f.high.rolling(5).max().shift(1)
@@ -147,7 +151,7 @@ def score_side(f: pd.DataFrame, side: str):
     rsi=float(c.rsi) if pd.notna(c.rsi) else 50
     momentum = 6 if (52 <= rsi <= 72 if long else 28 <= rsi <= 48) else 0
     flow = float(c.buyratio) if pd.notna(c.buyratio) else .5
-    flow_pts=(10 if (flow>=.55 if long else flow<=.45) else 0)+(5 if vol>=1.2 else 0)+(5 if (rsi>=50 if long else rsi<=50) else 0)+(5 if float(c.adx) >= 18 if "adx" in f else 0)
+    flow_pts=(10 if (flow>=.55 if long else flow<=.45) else 0)+(5 if vol>=1.2 else 0)+(5 if (rsi>=50 if long else rsi<=50) else 0)+(5 if pd.notna(c.adx) and float(c.adx)>=18 else 0)
     return {
         "trend_pullback": clip(trend_pts),
         "vwap_reclaim": clip(vwap_pts),
