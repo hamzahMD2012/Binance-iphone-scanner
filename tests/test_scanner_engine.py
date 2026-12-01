@@ -8,6 +8,7 @@ class ScoringTests(unittest.TestCase):
         n=80
         close=np.linspace(100,120,n)
         self.frame=pd.DataFrame({
+            "time":np.arange(n,dtype=np.int64)*60_000,
             "open":close-.2,"high":close+.5,"low":close-.5,"close":close,
             "ema9":close-.1,"ema20":close-.3,"ema50":close-.5,
             "rsi":60.0,"volx":1.5,"buyratio":.6,"atr":1.0,
