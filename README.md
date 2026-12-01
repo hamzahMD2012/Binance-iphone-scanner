@@ -12,11 +12,11 @@ A responsive Progressive Web App backed by FastAPI. It is designed to be opened 
 
 ## Features in this build
 - Mobile-first PWA shell and desktop-responsive dashboard.
-- Live scans for BTCUSDT, ETHUSDT, SOLUSDT (editable watchlist; max 15 pairs per manual scan).
-- Spot and USDT-M Futures modes; intraday and scalping playbooks.
-- Score cards, entry/stop/target reference levels, Binance chart links.
+- Dynamic full-universe scans of all active Binance Spot pairs (USDT, USDC, USD) or USD-M perpetual Futures pairs (USDT, USDC); no selected-pair watchlist is required.
+- Separate Spot BUY/SELL-exit scoring and isolated-margin Futures LONG/SHORT scoring; intraday-only 1m, 5m, 15m, 30m, 1h, 2h and 4h candle choices.
+- Selectable/deselectable confluence components, 0–100 opportunity scores, entry/stop/take-profit levels, volume, spread, 1h/4h/24h changes, Futures funding/open interest/mark-index basis, position sizing and calculators.
 - Browser notification permission and qualified-signal notifications while the app is open.
-- Cloud-side background monitor checks the default BTC/ETH/SOL watchlist in both modes every minute and keeps a small alert inbox. This continues while the cloud service is running, even if the phone is closed. **This starter build does not yet implement Web Push delivery to a closed iPhone app**; phone notifications require the installed app to be open/active. A later release can add VAPID/Web Push.
+- Legacy cloud alert monitor is separate from the new all-market scanner and is disabled in the current full-market build to avoid scanning a fixed coin list.
 - 90/180/365-day backtest runner using the bundled historical script; results table appears after it finishes.
 - Backtest downloads and caches public 1-minute OHLCV candles. Large tests may take a long time and require persistent disk.
 
@@ -70,3 +70,15 @@ Without VAPID configuration, the in-app alert inbox and foreground notifications
 - Watchlist refresh interval is selectable from 15, 30, 60 seconds, or 5 minutes. This controls how often the app requests a scan; it does not create native 1-second Binance candles. Standard Binance kline intervals remain 1m and higher in this scanner.
 - Full-market scans take time and are subject to Binance public API rate limits. Do not run all-market scans on a one-second cadence.
 - Leverage choices from 1x to 50x are sizing assumptions only. The app remains read-only and never places orders or changes account leverage.
+
+
+## Full-market intraday scanner (v2)
+- Default quote selection is **ALL** available USDT, USDC and USD pairs for Spot; Futures scans active USDT/USDC USD-M perpetuals. USD coin-margined contracts are not implemented.
+- Spot produces BUY and bearish SELL/exit alerts (Spot SELL is not short selling). Futures produces separate LONG and SHORT opportunities with isolated-margin position-sizing assumptions.
+- Candle timeframe selection: 1m, 5m, 15m, 30m, 1h, 2h, 4h. The 1-second option is a live ticker-price refresh, not a native Binance 1-second kline or second-by-second closed-candle signal.
+- Each selected component contributes points to a normalized 0–100 opportunity score. Users can enable or disable components; the signal card intentionally displays total/component points rather than naming the contributing strategy.
+- Futures fields include current open interest and estimated quote notional, funding, mark/index price, basis, spread and estimated isolated margin. Open-interest changes over time are not yet calculated.
+- The 1-second ticker refresh updates visible signal prices only. It does not rescan all candles or recompute every pair's strategy score each second. Full-universe scans run asynchronously with bounded concurrency and Binance public API throttling.
+- The Craig Percoco-inspired model is a mechanical, independently implemented interpretation of publicly described concepts: liquidity sweeps, market-structure shifts, displacement, order-block proxies, fair-value gaps and midpoint retests, with Fibonacci and higher-timeframe confluence. It does not copy proprietary paid indicators or imply that the creator's reported performance is reproducible.
+- No strategy is proven profitable by being included. The scoring is an unvalidated ranking heuristic until tested on Binance pairs with realistic fees, spread, slippage, funding and out-of-sample data. Use the backtest and paper trading before risking capital.
+- The leverage selector (1x–50x) affects hypothetical notional/margin sizing only. It does not change Binance isolated/cross settings or submit orders. Liquidation prices are not estimated because maintenance-margin tiers and account state are required.
