@@ -218,7 +218,7 @@ def v2_scan_start(payload: dict):
     tfs=list(dict.fromkeys(str(x) for x in payload.get("timeframes",["1m","5m","15m","1h","4h"])))
     strategies=list(dict.fromkeys(str(x) for x in payload.get("strategies",list(intraday_engine.STRATEGIES))))
     if mode not in ("Spot","Futures"): raise HTTPException(400,"Choose Spot or Futures")
-    if quote not in intraday_engine.QUOTES: raise HTTPException(400,"Quote asset must be USDT, USDC, or USD")
+    if quote not in intraday_engine.QUOTES and quote!="ALL": raise HTTPException(400,"Quote asset must be USDT, USDC, or USD")
     if mode=="Futures" and quote=="USD": raise HTTPException(400,"USD coin-margined delivery/perpetual contracts are not supported in this USD-M isolated scanner. Choose USDT or USDC.")
     if not tfs or any(x not in intraday_engine.TIMEFRAMES for x in tfs): raise HTTPException(400,"Choose one or more supported candle timeframes. 1-second is live ticker refresh, not a candle.")
     if not strategies or any(x not in intraday_engine.STRATEGIES for x in strategies): raise HTTPException(400,"Choose at least one valid scoring setup")
@@ -240,7 +240,7 @@ def v2_scan_start(payload: dict):
         try:
             result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress)
             with V2_SCAN_LOCK:
-                V2_SCAN_STATE["signals"]=result["signals"]
+                V2_SCAN_STATE["signals"]=result["signals"][:2500]
                 V2_SCAN_STATE["total"]=result["total_pairs"]
                 V2_SCAN_STATE["progress"]=result["processed"]
                 V2_SCAN_STATE["generated_at"]=result["generated_at"]
