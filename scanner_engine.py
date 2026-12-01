@@ -112,7 +112,7 @@ def clip(v): return max(0, min(25, float(v)))
 
 def score_side(f: pd.DataFrame, side: str):
     c, p = f.iloc[-1], f.iloc[-2]
-    long = side == "BUY"
+    long = side in ("BUY", "LONG")
     direction = 1 if long else -1
     trend = bool(c.close > c.ema9 > c.ema20 > c.ema50) if long else bool(c.close < c.ema9 < c.ema20 < c.ema50)
     pull = bool(c.low <= c.ema20*1.004 and c.close > c.ema20) if long else bool(c.high >= c.ema20*.996 and c.close < c.ema20)
