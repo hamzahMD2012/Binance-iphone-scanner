@@ -11,7 +11,7 @@ SPOT = "https://api.binance.com"
 FUT = "https://fapi.binance.com"
 QUOTES = {"USDT", "USDC", "USD"}
 TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h", "2h", "4h"}
-STRATEGIES = {"trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion", "anchored_vwap", "oi_price_confirmation", "funding_extreme_reversal", "opening_range_breakout"}
+STRATEGIES = {"trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion", "anchored_vwap", "oi_price_confirmation", "funding_extreme_reversal", "opening_range_breakout", "rsi_reset_continuation", "bollinger_squeeze", "support_rejection", "volume_climax_reversal", "relative_volume_trend"}
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.0"})
 CACHE: dict[tuple[str,str], tuple[float,list[str]]] = {}
@@ -222,6 +222,26 @@ def score_side(f: pd.DataFrame, side: str):
     or_low=float(opening.low.min()) if len(opening) else np.nan
     opening_breakout_pts=(15 if np.isfinite(or_high) and ((c.close>or_high and long) or (c.close<or_low and not long)) else 0)+(5 if vol>=1.25 else 0)+(5 if trend else 0)
 
+    # Spot-oriented intraday playbooks; directional SELL-side scores are bearish bias only.
+    rsi_reset = (42 <= rsi <= 58 and c.close > c.ema20 and c.ema20 > p.ema20) if long else (42 <= rsi <= 58 and c.close < c.ema20 and c.ema20 < p.ema20)
+    rsi_reset_pts=(15 if rsi_reset else 0)+(5 if trend else 0)+(5 if vol>=1.15 else 0)
+
+    bb_mid=f.close.rolling(20).mean(); bb_std=f.close.rolling(20).std()
+    bb_width=(4*bb_std/bb_mid.replace(0,np.nan))
+    squeeze=bb_width.iloc[-2] <= bb_width.rolling(50).quantile(.2).iloc[-2] if pd.notna(bb_width.rolling(50).quantile(.2).iloc[-2]) else False
+    bb_upper=bb_mid.iloc[-1]+2*bb_std.iloc[-1]; bb_lower=bb_mid.iloc[-1]-2*bb_std.iloc[-1]
+    bb_break=(c.close>bb_upper if long else c.close<bb_lower)
+    bollinger_squeeze_pts=(15 if squeeze and bb_break else 0)+(5 if vol>=1.3 else 0)+(5 if trend else 0)
+
+    support_reject=(c.low<=c.prior_lo*1.004 and c.close>c.prior_lo and c.close>c.open) if long else (c.high>=c.prior_hi*.996 and c.close<c.prior_hi and c.close<c.open)
+    support_rejection_pts=(15 if support_reject else 0)+(5 if vol>=1.1 else 0)+(5 if (c.close>c.ema20 if long else c.close<c.ema20) else 0)
+
+    body=abs(float(c.close)-float(c.open)); candle_range=max(float(c.high-c.low),1e-12)
+    climax=(vol>=2.0 and body/candle_range<.35 and ((c.close<c.open) if long else (c.close>c.open)))
+    volume_climax_reversal_pts=(15 if climax else 0)+(5 if (c.close>c.ema20 if long else c.close<c.ema20) else 0)+(5 if pd.notna(c.adx) and c.adx<25 else 0)
+
+    relative_volume_trend_pts=(10 if vol>=1.5 else 0)+(5 if trend else 0)+(5 if (c.close>c.vwap if long else c.close<c.vwap) else 0)+(5 if pd.notna(c.adx) and c.adx>=18 else 0)
+
     return {
         "trend_pullback": clip(trend_pts),
         "vwap_reclaim": clip(vwap_pts),
@@ -239,6 +259,11 @@ def score_side(f: pd.DataFrame, side: str):
         "opening_range_breakout": clip(opening_breakout_pts),
         "oi_price_confirmation": 0.0,
         "funding_extreme_reversal": 0.0,
+        "rsi_reset_continuation": clip(rsi_reset_pts),
+        "bollinger_squeeze": clip(bollinger_squeeze_pts),
+        "support_rejection": clip(support_rejection_pts),
+        "volume_climax_reversal": clip(volume_climax_reversal_pts),
+        "relative_volume_trend": clip(relative_volume_trend_pts),
     }
 
 def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strategies: list[str],
