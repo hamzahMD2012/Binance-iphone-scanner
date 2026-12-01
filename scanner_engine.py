@@ -11,7 +11,7 @@ SPOT = "https://api.binance.com"
 FUT = "https://fapi.binance.com"
 QUOTES = {"USDT", "USDC", "USD"}
 TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h", "2h", "4h"}
-STRATEGIES = {"trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion"}
+STRATEGIES = {"trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion", "anchored_vwap", "oi_price_confirmation", "funding_extreme_reversal", "opening_range_breakout"}
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.0"})
 CACHE: dict[tuple[str,str], tuple[float,list[str]]] = {}
@@ -98,6 +98,16 @@ def candles(mode: str, symbol: str, tf: str):
     day = pd.to_datetime(f.time,unit="ms",utc=True).dt.strftime("%Y-%m-%d")
     typ = (f.high+f.low+c)/3
     f["vwap"] = (typ*f.volume).groupby(day).cumsum()/f.volume.groupby(day).cumsum().replace(0,np.nan)
+    # Rolling swing-anchored VWAP proxies; anchors reset to the latest 50-bar extreme.
+    low_anchor=f.low.rolling(50,min_periods=10).apply(lambda x: int(np.argmin(x)),raw=True)
+    high_anchor=f.high.rolling(50,min_periods=10).apply(lambda x: int(np.argmax(x)),raw=True)
+    f["avwap_swing_low"]=np.nan; f["avwap_swing_high"]=np.nan
+    for i in range(len(f)):
+        if pd.notna(low_anchor.iloc[i]) and pd.notna(high_anchor.iloc[i]):
+            li=max(0,i-49)+int(low_anchor.iloc[i]); hi=max(0,i-49)+int(high_anchor.iloc[i])
+            vl=f.volume.iloc[li:i+1]; vh=f.volume.iloc[hi:i+1]
+            f.loc[i,"avwap_swing_low"]=float((typ.iloc[li:i+1]*vl).sum()/vl.sum()) if vl.sum()>0 else np.nan
+            f.loc[i,"avwap_swing_high"]=float((typ.iloc[hi:i+1]*vh).sum()/vh.sum()) if vh.sum()>0 else np.nan
     up_move=f.high.diff(); down_move=-f.low.diff(); pdm=up_move.where((up_move>down_move)&(up_move>0),0.0); mdm=down_move.where((down_move>up_move)&(down_move>0),0.0)
     atr_safe=tr.ewm(alpha=1/14,adjust=False).mean().replace(0,np.nan)
     pdi=100*pdm.ewm(alpha=1/14,adjust=False).mean()/atr_safe; mdi=100*mdm.ewm(alpha=1/14,adjust=False).mean()/atr_safe
@@ -200,6 +210,18 @@ def score_side(f: pd.DataFrame, side: str):
     range_fade = bool(c.high >= upper and c.close < upper and c.close < c.open) if not long else bool(c.low <= lower and c.close > lower and c.close > c.open)
     range_reversion_pts = (15 if range_fade and pd.notna(c.adx) and c.adx < 20 else 0) + (5 if pd.notna(c.adx) and c.adx < 18 else 0) + (5 if vol >= 1.1 else 0)
 
+    avwap=float(c.avwap_swing_low) if long and pd.notna(c.avwap_swing_low) else float(c.avwap_swing_high) if pd.notna(c.avwap_swing_high) else np.nan
+    anchored_vwap_pts=(15 if np.isfinite(avwap) and ((c.low<=avwap*1.003 and c.close>avwap) if long else (c.high>=avwap*.997 and c.close<avwap)) else 0)+(5 if trend else 0)+(5 if vol>=1.1 else 0)
+
+    # Opening-range proxy: first 30 minutes of UTC day, only used after the range has formed.
+    utc_day=pd.to_datetime(f.time,unit="ms",utc=True).dt.floor("D")
+    same=utc_day==utc_day.iloc[-1]
+    day_rows=f.loc[same]
+    opening=day_rows.iloc[:30] if len(day_rows)>=30 else day_rows.iloc[:0]
+    or_high=float(opening.high.max()) if len(opening) else np.nan
+    or_low=float(opening.low.min()) if len(opening) else np.nan
+    opening_breakout_pts=(15 if np.isfinite(or_high) and ((c.close>or_high and long) or (c.close<or_low and not long)) else 0)+(5 if vol>=1.25 else 0)+(5 if trend else 0)
+
     return {
         "trend_pullback": clip(trend_pts),
         "vwap_reclaim": clip(vwap_pts),
@@ -213,10 +235,14 @@ def score_side(f: pd.DataFrame, side: str):
         "failed_breakout": clip(failed_breakout_pts),
         "ema_continuation": clip(ema_continuation_pts),
         "range_reversion": clip(range_reversion_pts),
+        "anchored_vwap": clip(anchored_vwap_pts),
+        "opening_range_breakout": clip(opening_breakout_pts),
+        "oi_price_confirmation": 0.0,
+        "funding_extreme_reversal": 0.0,
     }
 
 def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strategies: list[str],
-              tick: dict, book: dict, premium: dict, capital: float, risk_pct: float, leverage: int, min_score: int):
+              tick: dict, book: dict, premium: dict, capital: float, risk_pct: float, leverage: int, min_score: int, oi_change: float | None = None):
     # Always calculate the requested frame and the 1h/4h change fields.
     needed=list(dict.fromkeys(timeframes+["1h","4h"]))
     frames={}
@@ -242,6 +268,12 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
         last=f.iloc[-1]; entry=float(last.close); atr=max(float(last.atr),entry*.0005)
         for side in sides:
             parts=score_side(f,side)
+            if mode=="Futures":
+                candle_move=(float(last.close)/float(f.iloc[-2].close)-1)*100 if float(f.iloc[-2].close) else 0
+                oi_ok=oi_change is not None and oi_change>=0.75 and ((candle_move>0 and side=="LONG") or (candle_move<0 and side=="SHORT"))
+                crowded=(premium_rate is not None and ((premium_rate>=0.04 and side=="SHORT") or (premium_rate<=-0.04 and side=="LONG")))
+                parts["oi_price_confirmation"]=25.0 if oi_ok else 0.0
+                parts["funding_extreme_reversal"]=25.0 if crowded else 0.0
             selected=[k for k in strategies if k in STRATEGIES]
             if not selected: continue
             score=round(sum(parts[k] for k in selected)/(25*len(selected))*100)
@@ -282,7 +314,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 "change_24h_pct":ch24,"quote_volume_24h":qvol,"spread_bps":spread,
                 "funding_pct":premium_rate,"next_funding_time":premium.get("nextFundingTime") if premium else None,"mark_price":mark,"index_price":index,"basis_pct":basis,
                 "taker_buy_ratio":float(last.buyratio) if pd.notna(last.buyratio) else None,"rsi":float(last.rsi) if pd.notna(last.rsi) else None,"adx":float(last.adx) if pd.notna(last.adx) else None,"atr_pct":float(last.atr)/entry*100 if entry else None,
-                "open_interest":None,"open_interest_notional":None,"updated_at":int(time.time()*1000)
+                "open_interest":None,"open_interest_notional":None,"oi_change_5m_pct":oi_change,"updated_at":int(time.time()*1000)
             })
     return out
 
@@ -294,24 +326,21 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     results=[]
     def work(sym):
         actual_quote=next((q for q in ("USDT","USDC","USD") if sym.endswith(q)),quote)
-        rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score)
+        oi_change=None; oi_value=None
         if mode=="Futures":
             try:
                 oi=get_json(FUT+"/fapi/v1/openInterest",{"symbol":sym})
-                val=float(oi.get("openInterest",0))
-                oi_change=None
-                try:
-                    hist=get_json(FUT+"/futures/data/openInterestHist",{"symbol":sym,"period":"5m","limit":2})
-                    if len(hist)>=2 and float(hist[-2].get("sumOpenInterest",0))>0:
-                        oi_change=(float(hist[-1]["sumOpenInterest"])/float(hist[-2]["sumOpenInterest"])-1)*100
-                except Exception:
-                    pass
-                for row in rows:
-                    row["open_interest"]=val
-                    row["open_interest_notional"]=val*float(row["mark_price"] or row["price"])
-                    row["oi_change_5m_pct"]=oi_change
+                oi_value=float(oi.get("openInterest",0))
+                hist=get_json(FUT+"/futures/data/openInterestHist",{"symbol":sym,"period":"5m","limit":2})
+                if len(hist)>=2 and float(hist[-2].get("sumOpenInterest",0))>0:
+                    oi_change=(float(hist[-1]["sumOpenInterest"])/float(hist[-2]["sumOpenInterest"])-1)*100
             except Exception:
                 pass
+        rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score,oi_change)
+        for row in rows:
+            if mode=="Futures" and oi_value is not None:
+                row["open_interest"]=oi_value
+                row["open_interest_notional"]=oi_value*float(row["mark_price"] or row["price"])
         return rows
     # Bounded workers + shared throttle; progress updates as every pair completes.
     with ThreadPoolExecutor(max_workers=4) as pool:
