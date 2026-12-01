@@ -1,0 +1,261 @@
+"""Intraday all-market scanner. Public Binance market data only; never submits orders."""
+from __future__ import annotations
+import threading, time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any
+import numpy as np
+import pandas as pd
+import requests
+
+SPOT = "https://api.binance.com"
+FUT = "https://fapi.binance.com"
+QUOTES = {"USDT", "USDC", "USD"}
+TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h", "2h", "4h"}
+STRATEGIES = {"trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow"}
+SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.0"})
+CACHE: dict[tuple[str,str], tuple[float,list[str]]] = {}
+CACHE_LOCK = threading.Lock()
+REQUEST_LOCK = threading.Lock()
+LAST_REQUEST = 0.0
+
+def get_json(url: str, params: dict | None = None, timeout: int = 12):
+    global LAST_REQUEST
+    # A small shared throttle keeps the full-universe worker from bursting the public API.
+    with REQUEST_LOCK:
+        wait = 0.06 - (time.monotonic() - LAST_REQUEST)
+        if wait > 0: time.sleep(wait)
+        LAST_REQUEST = time.monotonic()
+    r = SESSION.get(url, params=params, timeout=timeout)
+    if r.status_code in (418, 429):
+        time.sleep(2)
+        r = SESSION.get(url, params=params, timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+def universe(mode: str, quote: str):
+    mode, quote = mode.title(), quote.upper()
+    if mode not in ("Spot", "Futures") or quote not in QUOTES:
+        raise ValueError("Choose Spot or Isolated Perpetual Futures and USDT, USDC, or USD.")
+    key = (mode, quote); now = time.time()
+    with CACHE_LOCK:
+        hit = CACHE.get(key)
+        if hit and now-hit[0] < 300: return list(hit[1])
+    if mode == "Spot":
+        data = get_json(SPOT + "/api/v3/exchangeInfo")
+        pairs = [x["symbol"] for x in data.get("symbols", [])
+                 if x.get("status") == "TRADING" and x.get("quoteAsset") == quote
+                 and x.get("isSpotTradingAllowed", True)
+                 and (x.get("permissions") is None or "SPOT" in x.get("permissions", []))
+                 and not any(x.get("baseAsset","").endswith(s) for s in ("UP","DOWN","BULL","BEAR"))]
+    else:
+        data = get_json(FUT + "/fapi/v1/exchangeInfo")
+        pairs = [x["symbol"] for x in data.get("symbols", [])
+                 if x.get("status") == "TRADING" and x.get("contractType") == "PERPETUAL"
+                 and x.get("quoteAsset") == quote]
+    pairs.sort()
+    with CACHE_LOCK: CACHE[key] = (now, pairs)
+    return pairs
+
+def snapshot(mode: str):
+    base = FUT if mode == "Futures" else SPOT
+    path = "/fapi/v1" if mode == "Futures" else "/api/v3"
+    tick = get_json(base + path + "/ticker/24hr")
+    book = get_json(base + path + "/ticker/bookTicker")
+    ticks = {x["symbol"]: x for x in tick}
+    books = {x["symbol"]: x for x in book}
+    premiums = {}
+    if mode == "Futures":
+        try:
+            premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex")}
+        except Exception:
+            pass
+    return ticks, books, premiums
+
+def candles(mode: str, symbol: str, tf: str):
+    base, path = (FUT, "/fapi/v1/klines") if mode == "Futures" else (SPOT, "/api/v3/klines")
+    raw = get_json(base + path, {"symbol": symbol, "interval": tf, "limit": 120})
+    if not raw or len(raw) < 55: return None
+    cols = ["time","open","high","low","close","volume","close_time","quote_volume","trades","taker_base","taker_quote","ignore"]
+    f = pd.DataFrame(raw, columns=cols)
+    for c in ("open","high","low","close","volume","quote_volume","taker_base"):
+        f[c] = pd.to_numeric(f[c], errors="coerce")
+    # Exclude the currently forming candle; all scores use completed candles.
+    f = f.iloc[:-1].reset_index(drop=True)
+    if len(f) < 50: return None
+    c = f.close
+    for n in (9,20,50): f[f"ema{n}"] = c.ewm(span=n, adjust=False).mean()
+    d = c.diff(); up=d.clip(lower=0).ewm(alpha=1/14,adjust=False).mean()
+    dn=(-d.clip(upper=0)).ewm(alpha=1/14,adjust=False).mean()
+    f["rsi"] = 100-100/(1+up/dn.replace(0,np.nan))
+    tr = pd.concat([f.high-f.low,(f.high-c.shift()).abs(),(f.low-c.shift()).abs()],axis=1).max(axis=1)
+    f["atr"] = tr.ewm(alpha=1/14,adjust=False).mean()
+    f["volx"] = f.volume/f.volume.rolling(20).mean().shift(1).replace(0,np.nan)
+    f["buyratio"] = f.taker_base/f.volume.replace(0,np.nan)
+    day = pd.to_datetime(f.time,unit="ms",utc=True).dt.strftime("%Y-%m-%d")
+    typ = (f.high+f.low+c)/3
+    f["vwap"] = (typ*f.volume).groupby(day).cumsum()/f.volume.groupby(day).cumsum().replace(0,np.nan)
+    f["prior_hi"] = f.high.rolling(20).max().shift(1)
+    f["prior_lo"] = f.low.rolling(20).min().shift(1)
+    f["swing_hi"] = f.high.rolling(5).max().shift(1)
+    f["swing_lo"] = f.low.rolling(5).min().shift(1)
+    return f
+
+def clip(v): return max(0, min(25, float(v)))
+
+def score_side(f: pd.DataFrame, side: str):
+    c, p = f.iloc[-1], f.iloc[-2]
+    long = side == "BUY"
+    direction = 1 if long else -1
+    trend = bool(c.close > c.ema9 > c.ema20 > c.ema50) if long else bool(c.close < c.ema9 < c.ema20 < c.ema50)
+    pull = bool(c.low <= c.ema20*1.004 and c.close > c.ema20) if long else bool(c.high >= c.ema20*.996 and c.close < c.ema20)
+    trend_pts = (15 if trend else 0) + (10 if pull else 0)
+
+    vwap_cross = bool(p.close <= p.vwap and c.close > c.vwap) if long else bool(p.close >= p.vwap and c.close < c.vwap)
+    vwap_pts = (16 if vwap_cross else 0) + (5 if (c.close > c.vwap if long else c.close < c.vwap) else 0) + (4 if trend else 0)
+
+    breakout = bool(c.close > c.prior_hi) if long else bool(c.close < c.prior_lo)
+    vol = float(c.volx) if pd.notna(c.volx) else 0
+    breakout_pts = (14 if breakout else 0) + (7 if vol >= 1.5 else 4 if vol >= 1.2 else 0) + (4 if float(c.atr)/float(c.close) > .001 else 0)
+
+    # Liquidity sweep -> displacement / market-structure shift -> OB/FVG retracement.
+    swept = bool(c.low < c.prior_lo and c.close > c.prior_lo) if long else bool(c.high > c.prior_hi and c.close < c.prior_hi)
+    mss = bool(c.close > p.swing_hi) if long else bool(c.close < p.swing_lo)
+    body = abs(float(c.close)-float(c.open))
+    atr = max(float(c.atr), 1e-12)
+    displacement = body >= 1.15*atr and (c.close > c.open if long else c.close < c.open) and vol >= 1.25
+    # Three-candle imbalance; midpoint proximity is a possible retracement zone.
+    fvg = bool(f.high.iloc[-3] < f.low.iloc[-1]) if long else bool(f.low.iloc[-3] > f.high.iloc[-1])
+    fvg_mid = (float(f.high.iloc[-3])+float(f.low.iloc[-1]))/2 if long else (float(f.low.iloc[-3])+float(f.high.iloc[-1]))/2
+    fvg_near = fvg and abs(float(c.close)-fvg_mid) <= .65*atr
+    # Last opposite candle before a displacement is a mechanical order-block proxy.
+    ob = False
+    for j in range(len(f)-2, max(0,len(f)-7), -1):
+        row=f.iloc[j]
+        opposite = row.close < row.open if long else row.close > row.open
+        if opposite and displacement: ob=True; break
+    inflection = bool(c.close > p.swing_hi and c.low <= p.swing_hi*1.003) if long else bool(c.close < p.swing_lo and c.high >= p.swing_lo*.997)
+    liq_pts = (5 if swept else 0)+(5 if mss else 0)+(4 if displacement else 0)+(4 if fvg_near else 0)+(3 if ob else 0)+(4 if inflection else 0)
+
+    # Fibonacci retracement confluence of the recent 50-bar impulse.
+    recent=f.iloc[-51:-1]
+    hi=float(recent.high.max()); lo=float(recent.low.min()); span=max(hi-lo,1e-12)
+    levels=[hi-span*x for x in (.382,.5,.618)] if long else [lo+span*x for x in (.382,.5,.618)]
+    fib_near=min(abs(float(c.close)-x) for x in levels) <= .35*atr
+    fib_pts=(12 if fib_near else 0)+(8 if trend else 0)+(5 if (mss or pull) else 0)
+
+    rsi=float(c.rsi) if pd.notna(c.rsi) else 50
+    momentum = 6 if (52 <= rsi <= 72 if long else 28 <= rsi <= 48) else 0
+    flow = float(c.buyratio) if pd.notna(c.buyratio) else .5
+    flow_pts=(10 if (flow>=.55 if long else flow<=.45) else 0)+(5 if vol>=1.2 else 0)+(5 if (rsi>=50 if long else rsi<=50) else 0)+(5 if float(c.adx) >= 18 if "adx" in f else 0)
+    return {
+        "trend_pullback": clip(trend_pts),
+        "vwap_reclaim": clip(vwap_pts),
+        "breakout_volume": clip(breakout_pts),
+        "liquidity_fvg": clip(liq_pts),
+        "fib_retest": clip(fib_pts),
+        "momentum_flow": clip(momentum+flow_pts),
+    }
+
+def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strategies: list[str],
+              tick: dict, book: dict, premium: dict, capital: float, risk_pct: float, leverage: int, min_score: int):
+    # Always calculate the requested frame and the 1h/4h change fields.
+    needed=list(dict.fromkeys(timeframes+["1h","4h"]))
+    frames={}
+    for tf in needed:
+        if tf == "1s": continue
+        frames[tf]=candles(mode,symbol,tf)
+    sides=["BUY"] if mode=="Spot" else ["LONG","SHORT"]
+    try:
+        bid=float(book.get("bidPrice",0)); ask=float(book.get("askPrice",0))
+        spread=(ask-bid)/((ask+bid)/2)*10000 if bid>0 and ask>0 else None
+    except Exception: spread=None
+    price=float(tick.get("lastPrice",0) or 0)
+    ch24=float(tick.get("priceChangePercent",0) or 0)
+    qvol=float(tick.get("quoteVolume",0) or 0)
+    premium_rate=float(premium.get("lastFundingRate",0))*100 if premium else None
+    mark=float(premium.get("markPrice",price) or price) if premium else price
+    index=float(premium.get("indexPrice",mark) or mark) if premium else mark
+    basis=(mark/index-1)*100 if index else None
+    out=[]
+    for tf in [x for x in timeframes if x != "1s"]:
+        f=frames.get(tf)
+        if f is None or len(f)<50: continue
+        last=f.iloc[-1]; entry=float(last.close); atr=max(float(last.atr),entry*.0005)
+        for side in sides:
+            parts=score_side(f,side)
+            selected=[k for k in strategies if k in STRATEGIES]
+            if not selected: continue
+            score=round(sum(parts[k] for k in selected)/(25*len(selected))*100)
+            # Multi-timeframe agreement adds a modest confluence adjustment, not a strategy label.
+            higher=[frames[x].iloc[-1] for x in ("15m","1h","4h") if x in frames and x != tf and frames[x] is not None]
+            if higher:
+                agree=sum((r.close>r.ema20 if side in ("BUY","LONG") else r.close<r.ema20) for r in higher)
+                score=max(0,min(100,score + round((agree/len(higher)-.5)*10)))
+            dist=max(1.35*atr,entry*.0008)
+            d=1 if side in ("BUY","LONG") else -1
+            stop=entry-d*dist; tp1=entry+d*dist*1.5; tp2=entry+d*dist*2.5
+            risk_cash=max(0,capital*risk_pct/100)
+            qty=risk_cash/dist if dist>0 else 0
+            max_notional=capital*(leverage if mode=="Futures" else 1)
+            qty=min(qty,max_notional/entry if entry else 0)
+            notional=qty*entry
+            components={k:round(parts[k],1) for k in selected}
+            # A minimum liquidity and spread penalty prevents thin markets ranking too highly.
+            liquidity_penalty=0
+            if qvol < 100000: liquidity_penalty=15
+            elif qvol < 500000: liquidity_penalty=7
+            if spread is None: liquidity_penalty+=8
+            elif spread>30: liquidity_penalty+=15
+            elif spread>15: liquidity_penalty+=7
+            score=max(0,min(100,score-liquidity_penalty))
+            out.append({
+                "mode":mode,"quote_asset":quote,"symbol":symbol,"timeframe":tf,"side":side,
+                "score":score,"components":components,"qualified":score>=min_score,
+                "status":"BUY" if side=="BUY" and score>=min_score else "SELL" if mode=="Spot" and score>=min_score else "LONG" if side=="LONG" and score>=min_score else "SHORT" if side=="SHORT" and score>=min_score else "WATCH",
+                "price":price,"entry":entry,"stop":stop,"target1":tp1,"target2":tp2,
+                "qty_est":qty,"notional_est":notional,"risk_usdt":risk_cash,
+                "margin_est":notional/leverage if mode=="Futures" and leverage else notional,
+                "leverage":leverage if mode=="Futures" else 1,
+                "change_1h_pct":(float(frames["1h"].iloc[-1].close)/float(frames["1h"].iloc[-2].close)-1)*100 if frames.get("1h") is not None else None,
+                "change_4h_pct":(float(frames["4h"].iloc[-1].close)/float(frames["4h"].iloc[-2].close)-1)*100 if frames.get("4h") is not None else None,
+                "change_24h_pct":ch24,"quote_volume_24h":qvol,"spread_bps":spread,
+                "funding_pct":premium_rate,"mark_price":mark,"index_price":index,"basis_pct":basis,
+                "open_interest":None,"open_interest_notional":None,"updated_at":int(time.time()*1000)
+            })
+    return out
+
+def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str], capital: float,
+             risk_pct: float, leverage: int, min_score: int, progress=None):
+    pairs=universe(mode,quote)
+    ticks,books,premiums=snapshot(mode)
+    candidates=[s for s in pairs if s in ticks and s in books]
+    results=[]
+    def work(sym):
+        rows=scan_pair(mode,quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score)
+        if mode=="Futures":
+            try:
+                oi=get_json(FUT+"/fapi/v1/openInterest",{"symbol":sym})
+                val=float(oi.get("openInterest",0))
+                for row in rows:
+                    row["open_interest"]=val
+                    row["open_interest_notional"]=val*float(row["mark_price"] or row["price"])
+            except Exception:
+                pass
+        return rows
+    # Bounded workers + shared throttle; progress updates as every pair completes.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures={pool.submit(work,s):s for s in candidates}
+        done=0
+        for future in as_completed(futures):
+            try: results.extend(future.result())
+            except Exception as exc: results.append({"mode":mode,"symbol":futures[future],"error":str(exc)})
+            done+=1
+            if progress: progress(done,len(candidates),results)
+    results.sort(key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)
+    return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"processed":len(candidates),
+            "signals":results,"generated_at":int(time.time()*1000)}
+
+def live_prices(mode: str):
+    base,path=(FUT,"/fapi/v1/ticker/price") if mode=="Futures" else (SPOT,"/api/v3/ticker/price")
+    return get_json(base+path)
