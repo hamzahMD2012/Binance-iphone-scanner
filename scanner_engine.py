@@ -89,7 +89,7 @@ def snapshot(mode: str):
             pass
     return ticks, books, premiums
 
-def candles(mode: str, symbol: str, tf: str):
+def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False):
     base, path = (FUT, "/fapi/v1/klines") if mode == "Futures" else (SPOT, "/api/v3/klines")
     raw = get_json(base + path, {"symbol": symbol, "interval": tf, "limit": 100}, cache_ttl=12 if tf=="1m" else 35)
     if not raw or len(raw) < 55: return None
@@ -112,16 +112,17 @@ def candles(mode: str, symbol: str, tf: str):
     day = pd.to_datetime(f.time,unit="ms",utc=True).dt.strftime("%Y-%m-%d")
     typ = (f.high+f.low+c)/3
     f["vwap"] = (typ*f.volume).groupby(day).cumsum()/f.volume.groupby(day).cumsum().replace(0,np.nan)
-    # Rolling swing-anchored VWAP proxies; anchors reset to the latest 50-bar extreme.
-    low_anchor=f.low.rolling(50,min_periods=10).apply(lambda x: int(np.argmin(x)),raw=True)
-    high_anchor=f.high.rolling(50,min_periods=10).apply(lambda x: int(np.argmax(x)),raw=True)
     f["avwap_swing_low"]=np.nan; f["avwap_swing_high"]=np.nan
-    for i in range(len(f)):
-        if pd.notna(low_anchor.iloc[i]) and pd.notna(high_anchor.iloc[i]):
-            li=max(0,i-49)+int(low_anchor.iloc[i]); hi=max(0,i-49)+int(high_anchor.iloc[i])
-            vl=f.volume.iloc[li:i+1]; vh=f.volume.iloc[hi:i+1]
-            f.loc[i,"avwap_swing_low"]=float((typ.iloc[li:i+1]*vl).sum()/vl.sum()) if vl.sum()>0 else np.nan
-            f.loc[i,"avwap_swing_high"]=float((typ.iloc[hi:i+1]*vh).sum()/vh.sum()) if vh.sum()>0 else np.nan
+    if need_avwap:
+        # Calculate costly swing-anchor series only when the strategy is selected.
+        low_anchor=f.low.rolling(50,min_periods=10).apply(lambda x: int(np.argmin(x)),raw=True)
+        high_anchor=f.high.rolling(50,min_periods=10).apply(lambda x: int(np.argmax(x)),raw=True)
+        for i in range(len(f)):
+            if pd.notna(low_anchor.iloc[i]) and pd.notna(high_anchor.iloc[i]):
+                li=max(0,i-49)+int(low_anchor.iloc[i]); hi=max(0,i-49)+int(high_anchor.iloc[i])
+                vl=f.volume.iloc[li:i+1]; vh=f.volume.iloc[hi:i+1]
+                f.loc[i,"avwap_swing_low"]=float((typ.iloc[li:i+1]*vl).sum()/vl.sum()) if vl.sum()>0 else np.nan
+                f.loc[i,"avwap_swing_high"]=float((typ.iloc[hi:i+1]*vh).sum()/vh.sum()) if vh.sum()>0 else np.nan
     up_move=f.high.diff(); down_move=-f.low.diff(); pdm=up_move.where((up_move>down_move)&(up_move>0),0.0); mdm=down_move.where((down_move>up_move)&(down_move>0),0.0)
     atr_safe=tr.ewm(alpha=1/14,adjust=False).mean().replace(0,np.nan)
     pdi=100*pdm.ewm(alpha=1/14,adjust=False).mean()/atr_safe; mdi=100*mdm.ewm(alpha=1/14,adjust=False).mean()/atr_safe
@@ -287,7 +288,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
     frames={}
     for tf in needed:
         if tf == "1s": continue
-        frames[tf]=candles(mode,symbol,tf)
+        frames[tf]=candles(mode,symbol,tf,"anchored_vwap" in strategies)
     sides=["BUY","SHORT"] if mode=="Spot" else ["LONG","SHORT"]
     try:
         bid=float(book.get("bidPrice",0)); ask=float(book.get("askPrice",0))
