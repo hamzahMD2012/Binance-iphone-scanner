@@ -27,6 +27,7 @@ class ScanRequest(BaseModel):
     capital:float=1000
     risk_pct:float=.5
     leverage:int=3
+    quote_asset:str='USDT'
 
 def fetch_json(url,params=None,timeout=12):
     r=S.get(url,params=params,timeout=timeout); r.raise_for_status(); return r.json()
