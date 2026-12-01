@@ -5,7 +5,7 @@ A responsive Progressive Web App backed by FastAPI. It is designed to be opened 
 ## Safety / access model
 - Uses public Binance market-data endpoints only.
 - Does not ask for Binance API keys, account credentials, or trading permissions.
-- No order, transfer, account, leverage-setting, or margin-setting endpoints are implemented.
+- No order, transfer, account, leverage-setting, or margin-setting endpoints are implemented. The Futures workflow is designed exclusively for USDⓈ-M perpetuals with isolated-margin sizing assumptions; the scanner cannot verify or enforce the margin mode selected in the user’s Binance account.
 - Spot is long-only; USDT-M Futures analysis supports long and short.
 - Position sizes are hypothetical estimates from manually entered capital/risk inputs.
 - Scores are confluence scores, not probabilities or guarantees.
@@ -13,7 +13,7 @@ A responsive Progressive Web App backed by FastAPI. It is designed to be opened 
 ## Features in this build
 - Mobile-first PWA shell and desktop-responsive dashboard.
 - Dynamic full-universe scans of all active Binance Spot pairs (USDT, USDC, USD) or USD-M perpetual Futures pairs (USDT, USDC); no selected-pair watchlist is required.
-- Separate Spot BUY/SELL-exit scoring and isolated-margin Futures LONG/SHORT scoring; intraday-only 1m, 5m, 15m, 30m, 1h, 2h and 4h candle choices.
+- Separate Spot BUY/SELL-exit scoring and isolated-margin-only USDⓈ-M perpetual Futures LONG/SHORT scoring; intraday-only 1m, 5m, 15m, 30m, 1h, 2h and 4h candle choices.
 - Selectable/deselectable confluence components, 0–100 opportunity scores, entry/stop/take-profit levels, volume, spread, 1h/4h/24h changes, Futures funding/open interest/mark-index basis, position sizing and calculators.
 - Browser notification permission and qualified-signal notifications while the app is open.
 - Legacy cloud alert monitor is separate from the new all-market scanner and is disabled in the current full-market build to avoid scanning a fixed coin list.
