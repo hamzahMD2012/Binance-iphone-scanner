@@ -199,7 +199,7 @@ def all_market_scan_status():
 import scanner_engine as intraday_engine
 V2_SCAN_STATE = {"running":False,"done":False,"error":None,"progress":0,"total":0,
                  "mode":None,"quote_asset":None,"signals":[],"generated_at":None,
-                 "timeframes":[],"strategies":[]}
+                 "timeframes":[],"strategies":[],"started_at":None}
 V2_SCAN_LOCK = threading.Lock()
 V2_TICK_CACHE = {"at":0.0,"mode":None,"quote_asset":None,"prices":[]}
 
@@ -227,9 +227,13 @@ def v2_scan_start(payload: dict):
     risk_pct=max(.05,min(2.0,float(payload.get("risk_pct",.5))))
     leverage=max(1,min(50,int(payload.get("leverage",3))))
     with V2_SCAN_LOCK:
+        # Recover a stale in-memory lock after a worker has outlived its expected window.
+        started=V2_SCAN_STATE.get("started_at")
+        if V2_SCAN_STATE["running"] and started and time.time()*1000-started > 45*60*1000:
+            V2_SCAN_STATE.update(running=False,done=True,error="Previous scan timed out; start a fresh scan.",updated_at=int(time.time()*1000))
         if V2_SCAN_STATE["running"]: raise HTTPException(409,"A full-market scan is already running")
         V2_SCAN_STATE.update(running=True,done=False,error=None,progress=0,total=0,
-          mode=mode,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies)
+          mode=mode,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,started_at=int(time.time()*1000))
     def progress(done,total,rows):
         with V2_SCAN_LOCK:
             V2_SCAN_STATE["progress"]=done
