@@ -35,13 +35,16 @@ def get_json(url: str, params: dict | None = None, timeout: int = 12):
 
 def universe(mode: str, quote: str):
     mode, quote = mode.title(), quote.upper()
-    if mode not in ("Spot", "Futures") or quote not in QUOTES:
+    if mode not in ("Spot", "Futures") or (quote not in QUOTES and quote != "ALL"):
         raise ValueError("Choose Spot or Isolated Perpetual Futures and USDT, USDC, or USD.")
     key = (mode, quote); now = time.time()
     with CACHE_LOCK:
         hit = CACHE.get(key)
         if hit and now-hit[0] < 300: return list(hit[1])
-    if mode == "Spot":
+    if quote == "ALL":
+        assets = ("USDT","USDC","USD") if mode == "Spot" else ("USDT","USDC")
+        pairs = sorted(set(sym for asset in assets for sym in universe(mode,asset)))
+    elif mode == "Spot":
         data = get_json(SPOT + "/api/v3/exchangeInfo")
         pairs = [x["symbol"] for x in data.get("symbols", [])
                  if x.get("status") == "TRADING" and x.get("quoteAsset") == quote
@@ -236,7 +239,8 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     candidates=[s for s in pairs if s in ticks and s in books]
     results=[]
     def work(sym):
-        rows=scan_pair(mode,quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score)
+        actual_quote=next((q for q in ("USDT","USDC","USD") if sym.endswith(q)),quote)
+        rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score)
         if mode=="Futures":
             try:
                 oi=get_json(FUT+"/fapi/v1/openInterest",{"symbol":sym})
