@@ -251,9 +251,17 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
             try:
                 oi=get_json(FUT+"/fapi/v1/openInterest",{"symbol":sym})
                 val=float(oi.get("openInterest",0))
+                oi_change=None
+                try:
+                    hist=get_json(FUT+"/futures/data/openInterestHist",{"symbol":sym,"period":"5m","limit":2})
+                    if len(hist)>=2 and float(hist[-2].get("sumOpenInterest",0))>0:
+                        oi_change=(float(hist[-1]["sumOpenInterest"])/float(hist[-2]["sumOpenInterest"])-1)*100
+                except Exception:
+                    pass
                 for row in rows:
                     row["open_interest"]=val
                     row["open_interest_notional"]=val*float(row["mark_price"] or row["price"])
+                    row["oi_change_5m_pct"]=oi_change
             except Exception:
                 pass
         return rows
