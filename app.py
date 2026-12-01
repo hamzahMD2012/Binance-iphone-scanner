@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os, threading, subprocess, sys, json, time, base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional
 import numpy as np
@@ -100,10 +101,14 @@ def scan_one(mode,symbol,req):
             bid,ask=float(book['bidPrice']),float(book['askPrice']); spread=(ask-bid)/((ask+bid)/2)*10000
         except Exception: spread=None
         tick=fetch_json((FUT if mode=='Futures' else SPOT)+('/fapi/v1/ticker/24hr' if mode=='Futures' else '/api/v3/ticker/24hr'),{'symbol':symbol})
-        funding=None
+        funding=None; open_interest=None
         if mode=='Futures':
             try: funding=float(fetch_json(FUT+'/fapi/v1/premiumIndex',{'symbol':symbol})['lastFundingRate'])*100
             except Exception: pass
+            try: open_interest=float(fetch_json(FUT+'/fapi/v1/openInterest',{'symbol':symbol})['openInterest'])
+            except Exception: pass
+        change_1h=(float(h1.close)/float(fs['1h'].iloc[-2].close)-1)*100 if len(fs['1h'])>1 and float(fs['1h'].iloc[-2].close) else None
+        change_4h=(float(h4.close)/float(fs['4h'].iloc[-2].close)-1)*100 if len(fs['4h'])>1 and float(fs['4h'].iloc[-2].close) else None
         for side in sides:
             tr={k:aligned(v,side) for k,v in [('1D',d),('4H',h4),('1H',h1),('15M',m15),('5M',m5)]}
             s_i,ok_i=setup(fs['15m'],side); t_i=trigger(fs['5m'],side,False)
@@ -120,7 +125,7 @@ def scan_one(mode,symbol,req):
                 dist=max(stopdist,entry*(.0008 if horizon=='Scalping' else .0015)); risk=req.capital*req.risk_pct/100
                 qty=risk/dist if dist>0 else 0; qty=min(qty,req.capital*(req.leverage if mode=='Futures' else 1)/entry)
                 direction=1 if side=='LONG' else -1
-                out.append({'mode':mode,'symbol':symbol,'side':side,'horizon':horizon,'score':score,'grade':'A' if score>=85 else 'B' if score>=75 else 'C' if score>=65 else '—','status':'ENTRY TRIGGER' if qualified else 'SETUP FORMING' if score>=floor-12 and stxt!='No clean setup' else 'WAIT','qualified':bool(qualified),'setup':stxt,'entry':entry,'stop':entry-direction*dist,'target1':entry+direction*dist,'target2':entry+direction*dist*(1.8 if horizon=='Scalping' else 2),'qty_est':qty,'notional_est':qty*entry,'24h_change_pct':float(tick.get('priceChangePercent',0)),'24h_quote_volume_m':float(tick.get('quoteVolume',0))/1e6,'spread_bps':spread,'funding_pct':funding,'updated_at':int(time.time()*1000)})
+                out.append({'mode':mode,'symbol':symbol,'side':side,'horizon':horizon,'score':score,'grade':'A' if score>=85 else 'B' if score>=75 else 'C' if score>=65 else '—','status':'ENTRY TRIGGER' if qualified else 'SETUP FORMING' if score>=floor-12 and stxt!='No clean setup' else 'WAIT','qualified':bool(qualified),'setup':stxt,'entry':entry,'stop':entry-direction*dist,'target1':entry+direction*dist,'target2':entry+direction*dist*(1.8 if horizon=='Scalping' else 2),'qty_est':qty,'notional_est':qty*entry,'24h_change_pct':float(tick.get('priceChangePercent',0)),'24h_quote_volume_m':float(tick.get('quoteVolume',0))/1e6,'spread_bps':spread,'funding_pct':funding,'open_interest':open_interest,'change_1h_pct':change_1h,'change_4h_pct':change_4h,'updated_at':int(time.time()*1000)})
         return out
     except Exception as e:
         return [{'mode':mode,'symbol':symbol,'error':str(e)}]
@@ -133,11 +138,65 @@ def manifest(): return FileResponse(STATIC/'manifest.webmanifest',media_type='ap
 def sw(): return FileResponse(STATIC/'sw.js',media_type='application/javascript')
 @app.get('/health')
 def health(): return {'status':'ok','read_only':True}
+
+# Dynamic market universe and asynchronous all-market scan. Public market data only.
+try:
+    from scanner_additions import discover_symbols
+except Exception:
+    discover_symbols = None
+SCAN_ALL = {'running': False, 'done': False, 'error': None, 'progress': 0, 'total': 0, 'mode': None, 'quote_asset': None, 'signals': [], 'started_at': None, 'updated_at': None}
+SCAN_ALL_LOCK = threading.Lock()
+
+@app.get('/api/symbols')
+def api_symbols(mode: str = 'Futures', quote_asset: str = 'USDT'):
+    if discover_symbols is None: raise HTTPException(503, 'Dynamic symbol discovery unavailable')
+    try:
+        items = discover_symbols(mode, quote_asset)
+        return {'mode': mode, 'quote_asset': quote_asset.upper(), 'count': len(items), 'symbols': [x['symbol'] for x in items]}
+    except ValueError as e: raise HTTPException(400, str(e))
+    except Exception as e: raise HTTPException(502, f'Binance metadata unavailable: {e}')
+
+@app.post('/api/scan/all/start')
+def start_all_market_scan(payload: dict):
+    if discover_symbols is None: raise HTTPException(503, 'Dynamic symbol discovery unavailable')
+    mode = str(payload.get('mode', 'Futures')).title(); quote = str(payload.get('quote_asset', 'USDT')).upper()
+    if mode not in ('Spot', 'Futures'): raise HTTPException(400, 'Invalid market mode')
+    if mode == 'Futures' and quote != 'USDT': raise HTTPException(400, 'This build scans USDT-M perpetual Futures; choose USDT')
+    try: symbols = [x['symbol'] for x in discover_symbols(mode, quote)]
+    except Exception as e: raise HTTPException(502, f'Could not load Binance market universe: {e}')
+    if not symbols: raise HTTPException(404, 'No active symbols found')
+    with SCAN_ALL_LOCK:
+        if SCAN_ALL['running']: raise HTTPException(409, 'An all-market scan is already running')
+        SCAN_ALL.update(running=True, done=False, error=None, progress=0, total=len(symbols), mode=mode, quote_asset=quote, signals=[], started_at=int(time.time()*1000), updated_at=int(time.time()*1000))
+    req = ScanRequest(mode=mode, symbols=['BTCUSDT'], min_score=int(payload.get('min_score',70)), capital=float(payload.get('capital',1000)), risk_pct=float(payload.get('risk_pct',.5)), leverage=int(payload.get('leverage',3)))
+    def worker():
+        collected=[]
+        try:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futures={pool.submit(scan_one, mode, sym, req): sym for sym in symbols}
+                for future in as_completed(futures):
+                    try: collected.extend(future.result())
+                    except Exception as exc: collected.append({'mode':mode,'symbol':futures[future],'error':str(exc)})
+                    with SCAN_ALL_LOCK:
+                        SCAN_ALL['progress'] += 1
+                        SCAN_ALL['signals'] = sorted([x for x in collected if not x.get('error')], key=lambda x:(bool(x.get('qualified')),x.get('score',0)), reverse=True)[:1500]
+                        SCAN_ALL['updated_at']=int(time.time()*1000)
+        except Exception as exc:
+            with SCAN_ALL_LOCK: SCAN_ALL['error']=str(exc)
+        finally:
+            with SCAN_ALL_LOCK: SCAN_ALL['running']=False; SCAN_ALL['done']=True; SCAN_ALL['updated_at']=int(time.time()*1000)
+    threading.Thread(target=worker, name='binance-all-market-scan', daemon=True).start()
+    return {'started':True,'mode':mode,'quote_asset':quote,'total':len(symbols),'note':'Background scan with conservative API concurrency.'}
+
+@app.get('/api/scan/all/status')
+def all_market_scan_status():
+    with SCAN_ALL_LOCK: return dict(SCAN_ALL)
+
 @app.post('/api/scan')
 def api_scan(req:ScanRequest):
     if req.mode not in ('Spot','Futures'): raise HTTPException(400,'mode must be Spot or Futures')
     symbols=[s.strip().upper() for s in req.symbols if s.strip()]
-    if not symbols or len(symbols)>15: raise HTTPException(400,'Provide 1–15 symbols')
+    if not symbols or len(symbols)>100: raise HTTPException(400,'Provide 1–100 symbols; use Scan All Markets for the full universe')
     if any(not s.endswith('USDT') or not s.replace('USDT','').isalnum() for s in symbols): raise HTTPException(400,'Only USDT pairs are supported')
     result=[]
     for sym in symbols: result.extend(scan_one(req.mode,sym,req))
