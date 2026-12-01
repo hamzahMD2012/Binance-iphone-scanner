@@ -234,12 +234,20 @@ def v2_scan_start(payload: dict):
         if V2_SCAN_STATE["running"]: raise HTTPException(409,"A full-market scan is already running")
         V2_SCAN_STATE.update(running=True,done=False,error=None,progress=0,total=0,
           mode=mode,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,started_at=int(time.time()*1000))
+    progress_last={"done":0,"at":0.0}
     def progress(done,total,rows):
+        now=time.monotonic()
+        # Publish progress in batches; sorting thousands of signal rows after every
+        # symbol used to consume CPU and slow down the scanner itself.
+        if done<total and done-progress_last["done"]<10 and now-progress_last["at"]<1.5:
+            return
+        progress_last.update(done=done,at=now)
+        top=sorted((x for x in rows if not x.get("error")),
+            key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)[:1200]
         with V2_SCAN_LOCK:
             V2_SCAN_STATE["progress"]=done
             V2_SCAN_STATE["total"]=total
-            V2_SCAN_STATE["signals"]=sorted([x for x in rows if not x.get("error")],
-                key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)[:2500]
+            V2_SCAN_STATE["signals"]=top
     def worker():
         try:
             result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress)
