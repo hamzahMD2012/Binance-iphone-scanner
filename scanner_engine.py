@@ -11,7 +11,7 @@ SPOT = "https://api.binance.com"
 FUT = "https://fapi.binance.com"
 QUOTES = {"USDT", "USDC", "USD"}
 TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h", "2h", "4h"}
-STRATEGIES = {"trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow"}
+STRATEGIES = {"trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion"}
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.0"})
 CACHE: dict[tuple[str,str], tuple[float,list[str]]] = {}
@@ -158,6 +158,48 @@ def score_side(f: pd.DataFrame, side: str):
     momentum = 6 if (52 <= rsi <= 72 if long else 28 <= rsi <= 48) else 0
     flow = float(c.buyratio) if pd.notna(c.buyratio) else .5
     flow_pts=(10 if (flow>=.55 if long else flow<=.45) else 0)+(5 if vol>=1.2 else 0)+(5 if (rsi>=50 if long else rsi<=50) else 0)+(5 if pd.notna(c.adx) and float(c.adx)>=18 else 0)
+    # Distinct futures-oriented playbooks: VWAP retest, breakout retest,
+    # volatility expansion, failed-breakout reversal, EMA continuation, range fade.
+    vwap_pullback = bool(
+        (c.low <= c.vwap*1.003 and c.close > c.vwap and c.close > c.open)
+        if long else
+        (c.high >= c.vwap*.997 and c.close < c.vwap and c.close < c.open)
+    )
+    vwap_pullback_pts = (15 if vwap_pullback else 0) + (5 if trend else 0) + (5 if vol >= 1.1 else 0)
+
+    level = float(c.prior_hi) if long and pd.notna(c.prior_hi) else float(c.prior_lo) if (not long and pd.notna(c.prior_lo)) else np.nan
+    recent_retest = f.iloc[-4:-1]
+    if np.isfinite(level):
+        broke = bool((recent_retest.close > level).any()) if long else bool((recent_retest.close < level).any())
+        retested = bool((recent_retest.low <= level*1.003).any() and c.close > level) if long else bool((recent_retest.high >= level*.997).any() and c.close < level)
+    else:
+        broke = retested = False
+    breakout_retest_pts = (15 if broke and retested else 0) + (5 if vol >= 1.25 else 0) + (5 if (c.close > c.ema9 if long else c.close < c.ema9) else 0)
+
+    atr_pct = float(c.atr)/max(float(c.close),1e-12)
+    prior_atr = f.atr.iloc[-21:-1].median()
+    compressed = pd.notna(prior_atr) and float(f.atr.iloc[-6:-1].median()) < float(prior_atr)*.85
+    expansion = pd.notna(prior_atr) and float(c.atr) > float(prior_atr)*1.15
+    directional = c.close > c.open if long else c.close < c.open
+    range_expansion_pts = (12 if compressed and expansion and directional else 0) + (8 if vol >= 1.5 else 0) + (5 if trend else 0)
+
+    failed = bool(
+        ((f.high.iloc[-5:-1] > f.prior_hi.iloc[-5:-1]) & (f.close.iloc[-5:-1] < f.prior_hi.iloc[-5:-1])).any()
+        if long else
+        ((f.low.iloc[-5:-1] < f.prior_lo.iloc[-5:-1]) & (f.close.iloc[-5:-1] > f.prior_lo.iloc[-5:-1])).any()
+    )
+    failed_breakout_pts = (15 if failed else 0) + (5 if (c.close < c.open if long else c.close > c.open) else 0) + (5 if vol >= 1.1 else 0)
+
+    ema_cont = bool(c.close > c.ema20 > c.ema50 and c.ema20 > p.ema20 and 48 <= rsi <= 70) if long else bool(c.close < c.ema20 < c.ema50 and c.ema20 < p.ema20 and 30 <= rsi <= 52)
+    ema_continuation_pts = 25 if ema_cont else 0
+
+    # Range fades are deliberately capped unless ADX is low and price rejects an outer band.
+    mid = f.close.rolling(20).mean().iloc[-1]
+    sd = f.close.rolling(20).std().iloc[-1]
+    upper, lower = mid+2*sd, mid-2*sd
+    range_fade = bool(c.high >= upper and c.close < upper and c.close < c.open) if not long else bool(c.low <= lower and c.close > lower and c.close > c.open)
+    range_reversion_pts = (15 if range_fade and pd.notna(c.adx) and c.adx < 20 else 0) + (5 if pd.notna(c.adx) and c.adx < 18 else 0) + (5 if vol >= 1.1 else 0)
+
     return {
         "trend_pullback": clip(trend_pts),
         "vwap_reclaim": clip(vwap_pts),
@@ -165,6 +207,12 @@ def score_side(f: pd.DataFrame, side: str):
         "liquidity_fvg": clip(liq_pts),
         "fib_retest": clip(fib_pts),
         "momentum_flow": clip(momentum+flow_pts),
+        "vwap_pullback": clip(vwap_pullback_pts),
+        "breakout_retest": clip(breakout_retest_pts),
+        "range_expansion": clip(range_expansion_pts),
+        "failed_breakout": clip(failed_breakout_pts),
+        "ema_continuation": clip(ema_continuation_pts),
+        "range_reversion": clip(range_reversion_pts),
     }
 
 def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strategies: list[str],
