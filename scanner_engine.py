@@ -126,7 +126,8 @@ def score_side(f: pd.DataFrame, side: str):
     breakout_pts = (14 if breakout else 0) + (7 if vol >= 1.5 else 4 if vol >= 1.2 else 0) + (4 if float(c.atr)/float(c.close) > .001 else 0)
 
     # Liquidity sweep -> displacement / market-structure shift -> OB/FVG retracement.
-    swept = bool(c.low < c.prior_lo and c.close > c.prior_lo) if long else bool(c.high > c.prior_hi and c.close < c.prior_hi)
+    sweep_window=f.iloc[-6:]
+    swept = bool(((sweep_window.low < sweep_window.prior_lo) & (sweep_window.close > sweep_window.prior_lo)).any()) if long else bool(((sweep_window.high > sweep_window.prior_hi) & (sweep_window.close < sweep_window.prior_hi)).any())
     mss = bool(c.close > p.swing_hi) if long else bool(c.close < p.swing_lo)
     body = abs(float(c.close)-float(c.open))
     atr = max(float(c.atr), 1e-12)
@@ -143,6 +144,8 @@ def score_side(f: pd.DataFrame, side: str):
         if opposite and displacement: ob=True; break
     inflection = bool(c.close > p.swing_hi and c.low <= p.swing_hi*1.003) if long else bool(c.close < p.swing_lo and c.high >= p.swing_lo*.997)
     liq_pts = (5 if swept else 0)+(5 if mss else 0)+(4 if displacement else 0)+(4 if fvg_near else 0)+(3 if ob else 0)+(4 if inflection else 0)
+    # A full high-confluence reading requires the sweep -> structure shift -> displacement/FVG sequence.
+    if not (swept and mss and displacement and fvg_near): liq_pts=min(liq_pts,12)
 
     # Fibonacci retracement confluence of the recent 50-bar impulse.
     recent=f.iloc[-51:-1]
@@ -199,7 +202,9 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             if higher:
                 agree=sum((r.close>r.ema20 if side in ("BUY","LONG") else r.close<r.ema20) for r in higher)
                 score=max(0,min(100,score + round((agree/len(higher)-.5)*10)))
-            dist=max(1.35*atr,entry*.0008)
+            swing_stop=float(f.low.iloc[-6:].min())-.1*atr if side in ("BUY","LONG") else float(f.high.iloc[-6:].max())+.1*atr
+            structure_dist=abs(entry-swing_stop)
+            dist=max(1.35*atr,structure_dist,entry*.0008)
             d=1 if side in ("BUY","LONG") else -1
             stop=entry-d*dist; tp1=entry+d*dist*2; tp2=entry+d*dist*4
             risk_cash=max(0,capital*risk_pct/100)
