@@ -278,7 +278,7 @@ def score_side(f: pd.DataFrame, side: str):
 
     # Rolling CVD divergence: price makes a fresh 20-bar extreme without confirming CVD.
     cvd=f["cvd"] if "cvd" in f.columns else pd.Series(np.zeros(len(f)),index=f.index)
-    cvd_div=bool((c.low<=f.low.iloc[-21:-1].min() and c.cvd>cvd.iloc[-21:-1].min()) if long else (c.high>=f.high.iloc[-21:-1].max() and c.cvd<cvd.iloc[-21:-1].max()))
+    cvd_div=bool((c.low<=f.low.iloc[-21:-1].min() and float(c.get("cvd",0))>cvd.iloc[-21:-1].min()) if long else (c.high>=f.high.iloc[-21:-1].max() and float(c.get("cvd",0))<cvd.iloc[-21:-1].max()))
     cvd_divergence_pts=(15 if cvd_div else 0)+(5 if vol>=1.1 else 0)+(5 if (c.close>c.open if long else c.close<c.open) else 0)
 
     # Breaker/mitigation are deliberately mechanical OHLCV proxies, not exchange order-block data.
