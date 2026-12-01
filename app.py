@@ -195,14 +195,17 @@ def all_market_scan_status():
 
 
 
-# Version 2 all-market scanner API. Separate Spot and isolated-margin Futures analysis.
+# Version 2 all-market scanner API. Independent Spot/Futures and Full/Bullseye sessions.
 import scanner_engine as intraday_engine
-V2_SCAN_STATE = {"running":False,"done":False,"error":None,"progress":0,"total":0,
-                 "mode":None,"quote_asset":None,"signals":[],"generated_at":None,
-                 "timeframes":[],"strategies":[],"started_at":None}
+V2_SCAN_SESSIONS = {}
 V2_SCAN_LOCK = threading.Lock()
 V2_TICK_CACHE = {"at":0.0,"mode":None,"quote_asset":None,"prices":[]}
-
+def _v2_state(session):
+    if session not in ("full-spot","full-futures","bull-spot","bull-futures"): raise HTTPException(400,"Invalid scan session")
+    with V2_SCAN_LOCK:
+        if session not in V2_SCAN_SESSIONS:
+            V2_SCAN_SESSIONS[session]={"running":False,"done":False,"error":None,"progress":0,"total":0,"mode":"Futures" if session.endswith("futures") else "Spot","session":session,"quote_asset":None,"signals":[],"generated_at":None,"timeframes":[],"strategies":[],"started_at":None}
+        return V2_SCAN_SESSIONS[session]
 @app.get("/api/v2/universe")
 def v2_universe(mode: str = "Spot", quote_asset: str = "USDT"):
     try:
@@ -210,76 +213,56 @@ def v2_universe(mode: str = "Spot", quote_asset: str = "USDT"):
         return {"mode":mode,"quote_asset":quote_asset.upper(),"count":len(pairs),"symbols":pairs}
     except ValueError as e: raise HTTPException(400,str(e))
     except Exception as e: raise HTTPException(502,f"Binance symbol discovery failed: {e}")
-
 @app.post("/api/v2/scan/start")
 def v2_scan_start(payload: dict):
-    mode=str(payload.get("mode","Spot")).title()
-    quote=str(payload.get("quote_asset","USDT")).upper()
+    mode=str(payload.get("mode","Spot")).title(); quote=str(payload.get("quote_asset","USDT")).upper()
+    session=str(payload.get("session") or ("full-"+mode.lower()))
+    expected="Futures" if session.endswith("futures") else "Spot"
+    if session not in ("full-spot","full-futures","bull-spot","bull-futures") or mode!=expected: raise HTTPException(400,"Scan session and market mode do not match")
     tfs=list(dict.fromkeys(str(x) for x in payload.get("timeframes",["1m","5m","15m","1h","4h"])))
     strategies=list(dict.fromkeys(str(x) for x in payload.get("strategies",list(intraday_engine.STRATEGIES))))
-    if mode not in ("Spot","Futures"): raise HTTPException(400,"Choose Spot or Futures")
     if quote not in intraday_engine.QUOTES and quote!="ALL": raise HTTPException(400,"Quote asset must be USDT, USDC, or USD")
-    if mode=="Futures" and quote=="USD": raise HTTPException(400,"USD coin-margined delivery/perpetual contracts are not supported in this USD-M isolated scanner. Choose USDT or USDC.")
-    if not tfs or any(x not in intraday_engine.TIMEFRAMES for x in tfs): raise HTTPException(400,"Choose one or more supported candle timeframes. 1-second is live ticker refresh, not a candle.")
+    if mode=="Futures" and quote=="USD": raise HTTPException(400,"Choose USDT or USDC for USD-M perpetual Futures.")
+    if not tfs or any(x not in intraday_engine.TIMEFRAMES for x in tfs): raise HTTPException(400,"Choose supported candle timeframes.")
     if not strategies or any(x not in intraday_engine.STRATEGIES for x in strategies): raise HTTPException(400,"Choose at least one valid scoring setup")
-    min_score=max(0,min(100,int(payload.get("min_score",65))))
-    capital=max(1.0,float(payload.get("capital",1000)))
-    risk_pct=max(.05,min(2.0,float(payload.get("risk_pct",.5))))
-    leverage=max(1,min(50,int(payload.get("leverage",3))))
+    min_score=max(0,min(100,int(payload.get("min_score",65)))); capital=max(1.0,float(payload.get("capital",1000)))
+    risk_pct=max(.05,min(2.0,float(payload.get("risk_pct",.5)))); leverage=max(1,min(50,int(payload.get("leverage",3))))
+    state=_v2_state(session)
     with V2_SCAN_LOCK:
-        # Recover a stale in-memory lock after a worker has outlived its expected window.
-        started=V2_SCAN_STATE.get("started_at")
-        if V2_SCAN_STATE["running"] and started and time.time()*1000-started > 45*60*1000:
-            V2_SCAN_STATE.update(running=False,done=True,error="Previous scan timed out; start a fresh scan.",updated_at=int(time.time()*1000))
-        if V2_SCAN_STATE["running"]: raise HTTPException(409,"A full-market scan is already running")
-        V2_SCAN_STATE.update(running=True,done=False,error=None,progress=0,total=0,
-          mode=mode,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,started_at=int(time.time()*1000))
+        started=state.get("started_at")
+        if state["running"] and started and time.time()*1000-started>45*60*1000: state.update(running=False,done=True,error="Previous scan timed out; start a fresh scan.")
+        if state["running"]: raise HTTPException(409,f"{session} scan is already running")
+        state.update(running=True,done=False,error=None,progress=0,total=0,mode=mode,session=session,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,started_at=int(time.time()*1000))
     progress_last={"done":0,"at":0.0}
     def progress(done,total,rows):
         now=time.monotonic()
-        # Publish progress in batches; sorting thousands of signal rows after every
-        # symbol used to consume CPU and slow down the scanner itself.
-        if done<total and done-progress_last["done"]<10 and now-progress_last["at"]<1.5:
-            return
+        if done<total and done-progress_last["done"]<10 and now-progress_last["at"]<1.5: return
         progress_last.update(done=done,at=now)
-        top=sorted((x for x in rows if not x.get("error")),
-            key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)[:1200]
-        with V2_SCAN_LOCK:
-            V2_SCAN_STATE["progress"]=done
-            V2_SCAN_STATE["total"]=total
-            V2_SCAN_STATE["signals"]=top
+        top=sorted((x for x in rows if not x.get("error")),key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)[:1200]
+        with V2_SCAN_LOCK: state.update(progress=done,total=total,signals=top)
     def worker():
         try:
             result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress)
-            with V2_SCAN_LOCK:
-                V2_SCAN_STATE["signals"]=result["signals"][:2500]
-                V2_SCAN_STATE["total"]=result["total_pairs"]
-                V2_SCAN_STATE["progress"]=result["processed"]
-                V2_SCAN_STATE["generated_at"]=result["generated_at"]
+            with V2_SCAN_LOCK: state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],generated_at=result["generated_at"])
         except Exception as e:
-            with V2_SCAN_LOCK: V2_SCAN_STATE["error"]=str(e)
+            with V2_SCAN_LOCK: state["error"]=str(e)
         finally:
-            with V2_SCAN_LOCK: V2_SCAN_STATE["running"]=False; V2_SCAN_STATE["done"]=True
-    threading.Thread(target=worker,name="binance-v2-full-market",daemon=True).start()
-    return {"started":True,"mode":mode,"quote_asset":quote,"timeframes":tfs,
-            "strategies":strategies,"message":"Scanning the full active Binance market universe in the background."}
-
+            with V2_SCAN_LOCK: state.update(running=False,done=True)
+    threading.Thread(target=worker,name="binance-"+session,daemon=True).start()
+    return {"started":True,"mode":mode,"session":session,"quote_asset":quote,"timeframes":tfs,"strategies":strategies,"message":"Scanning this market/session independently."}
 @app.get("/api/v2/scan/status")
-def v2_scan_status():
-    with V2_SCAN_LOCK: return dict(V2_SCAN_STATE)
-
+def v2_scan_status(session: str = "full-spot"):
+    state=_v2_state(session)
+    with V2_SCAN_LOCK: return dict(state)
 @app.get("/api/v2/tick")
 def v2_live_tick(mode: str = "Spot", quote_asset: str = "USDT"):
     now=time.monotonic()
-    if V2_TICK_CACHE["mode"]==mode and V2_TICK_CACHE["quote_asset"]==quote_asset and now-V2_TICK_CACHE["at"]<.8:
-        return {"mode":mode,"quote_asset":quote_asset,"prices":V2_TICK_CACHE["prices"],"cached":True}
+    if V2_TICK_CACHE["mode"]==mode and V2_TICK_CACHE["quote_asset"]==quote_asset and now-V2_TICK_CACHE["at"]<.8: return {"mode":mode,"quote_asset":quote_asset,"prices":V2_TICK_CACHE["prices"],"cached":True}
     try:
-        pairs=set(intraday_engine.universe(mode,quote_asset))
-        prices=[x for x in intraday_engine.live_prices(mode) if x.get("symbol") in pairs]
+        pairs=set(intraday_engine.universe(mode,quote_asset)); prices=[x for x in intraday_engine.live_prices(mode) if x.get("symbol") in pairs]
         V2_TICK_CACHE.update(at=now,mode=mode,quote_asset=quote_asset,prices=prices)
         return {"mode":mode,"quote_asset":quote_asset,"prices":prices,"cached":False}
     except Exception as e: raise HTTPException(502,f"Live price refresh failed: {e}")
-
 
 @app.post('/api/scan')
 def api_scan(req:ScanRequest):
