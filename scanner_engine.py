@@ -347,7 +347,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
     for tf in needed:
         if tf == "1s": continue
         frames[tf]=candles(mode,symbol,tf,"anchored_vwap" in strategies)
-    sides=["BUY","SHORT"] if mode=="Spot" else ["LONG","SHORT"]
+    sides=["BUY","SELL"] if mode=="Spot" else ["LONG","SHORT"]
     try:
         bid=float(book.get("bidPrice",0)); ask=float(book.get("askPrice",0))
         spread=(ask-bid)/((ask+bid)/2)*10000 if bid>0 and ask>0 else None
@@ -413,8 +413,8 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             out.append({
                 "mode":mode,"quote_asset":quote,"symbol":symbol,"timeframe":tf,"side":side,
                 "score":score,"components":components,"qualified":score>=min_score,
-                "status":"BUY" if mode=="Spot" and side=="BUY" and score>=min_score else "SHORT BIAS (MARGIN REQUIRED)" if mode=="Spot" and side=="SHORT" and score>=min_score else "LONG" if mode=="Futures" and side=="LONG" and score>=min_score else "SHORT" if mode=="Futures" and side=="SHORT" and score>=min_score else "WATCH",
-                "execution_supported": not (mode=="Spot" and side=="SHORT"),"signal_note":"Bearish Spot setup only; ordinary Spot cannot open a short. Binance Margin or a derivatives product is required." if mode=="Spot" and side=="SHORT" else None,
+                "status":"BUY" if mode=="Spot" and side=="BUY" and score>=min_score else "SELL" if mode=="Spot" and side=="SELL" and score>=min_score else "LONG" if mode=="Futures" and side=="LONG" and score>=min_score else "SHORT" if mode=="Futures" and side=="SHORT" and score>=min_score else "WATCH",
+                "execution_supported": True,"signal_note":"Bearish Spot SELL/exit signal; it does not open a short position." if mode=="Spot" and side=="SELL" else None,
                 "price":price,"entry":entry,"stop":stop,"target1":tp1,"target2":tp2,
                 "qty_est":qty,"notional_est":notional,"risk_usdt":risk_cash,
                 "margin_est":notional/leverage if mode=="Futures" and leverage else notional,
