@@ -11,7 +11,7 @@ SPOT = "https://api.binance.com"
 FUT = "https://fapi.binance.com"
 QUOTES = {"USDT", "USDC", "USD"}
 TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h", "2h", "4h"}
-STRATEGIES = {"trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion", "anchored_vwap", "oi_price_confirmation", "funding_extreme_reversal", "opening_range_breakout", "rsi_reset_continuation", "bollinger_squeeze", "support_rejection", "volume_climax_reversal", "relative_volume_trend"}
+STRATEGIES = {"trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion", "anchored_vwap", "oi_price_confirmation", "funding_extreme_reversal", "opening_range_breakout", "rsi_reset_continuation", "bollinger_squeeze", "support_rejection", "volume_climax_reversal", "relative_volume_trend", "turtle_soup", "equal_level_sweep", "cvd_divergence", "breaker_block", "mitigation_block", "premium_discount", "absorption_exhaustion", "oi_acceleration", "oi_flush_reversal"}
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.1"})
 CACHE: dict[tuple[str,str], tuple[float,list[str]]] = {}
@@ -109,6 +109,9 @@ def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False):
     f["atr"] = tr.ewm(alpha=1/14,adjust=False).mean()
     f["volx"] = f.volume/f.volume.rolling(20).mean().shift(1).replace(0,np.nan)
     f["buyratio"] = f.taker_base/f.volume.replace(0,np.nan)
+    # Approximate candle-level cumulative volume delta from taker-buy base volume.
+    f["delta_base"] = 2*f.taker_base-f.volume
+    f["cvd"] = f.delta_base.fillna(0).rolling(30,min_periods=1).sum()
     day = pd.to_datetime(f.time,unit="ms",utc=True).dt.strftime("%Y-%m-%d")
     typ = (f.high+f.low+c)/3
     f["vwap"] = (typ*f.volume).groupby(day).cumsum()/f.volume.groupby(day).cumsum().replace(0,np.nan)
@@ -261,6 +264,48 @@ def score_side(f: pd.DataFrame, side: str):
 
     relative_volume_trend_pts=(10 if vol>=1.5 else 0)+(5 if trend else 0)+(5 if (c.close>c.vwap if long else c.close<c.vwap) else 0)+(5 if pd.notna(c.adx) and c.adx>=18 else 0)
 
+    # Turtle Soup: sweep a prior 20-bar extreme and close back inside it.
+    turtle_soup = bool((c.low < c.prior_lo and c.close > c.prior_lo and c.close > c.open) if long else (c.high > c.prior_hi and c.close < c.prior_hi and c.close < c.open))
+    turtle_soup_pts=(15 if turtle_soup else 0)+(5 if vol>=1.2 else 0)+(5 if (c.close>c.ema9 if long else c.close<c.ema9) else 0)
+
+    # Equal-high/low sweep: recent swing levels cluster within 0.15%, then get swept/reclaimed.
+    prior=f.iloc[-31:-1]
+    tol=max(float(c.close)*.0015, float(c.atr)*.12)
+    eq_low=bool((prior.low.sub(float(prior.low.min())).abs()<=tol).sum()>=2)
+    eq_high=bool((prior.high.sub(float(prior.high.max())).abs()<=tol).sum()>=2)
+    equal_sweep=bool((eq_low and c.low<prior.low.min() and c.close>prior.low.min()) if long else (eq_high and c.high>prior.high.max() and c.close<prior.high.max()))
+    equal_level_sweep_pts=(15 if equal_sweep else 0)+(5 if vol>=1.15 else 0)+(5 if displacement else 0)
+
+    # Rolling CVD divergence: price makes a fresh 20-bar extreme without confirming CVD.
+    cvd=f.cvd
+    cvd_div=bool((c.low<=f.low.iloc[-21:-1].min() and c.cvd>cvd.iloc[-21:-1].min()) if long else (c.high>=f.high.iloc[-21:-1].max() and c.cvd<cvd.iloc[-21:-1].max()))
+    cvd_divergence_pts=(15 if cvd_div else 0)+(5 if vol>=1.1 else 0)+(5 if (c.close>c.open if long else c.close<c.open) else 0)
+
+    # Breaker/mitigation are deliberately mechanical OHLCV proxies, not exchange order-block data.
+    bos=bool(c.close>p.swing_hi if long else c.close<p.swing_lo)
+    opposing=None
+    for j in range(len(f)-3,max(0,len(f)-9),-1):
+        row=f.iloc[j]
+        if (row.close<row.open if long else row.close>row.open):
+            opposing=row
+            break
+    breaker_touch=bool(opposing is not None and ((c.low<=max(opposing.open,opposing.close) and c.close>opposing.high) if long else (c.high>=min(opposing.open,opposing.close) and c.close<opposing.low)))
+    breaker_block_pts=(15 if breaker_touch and bos else 0)+(5 if trend else 0)+(5 if vol>=1.1 else 0)
+    mitigation_touch=bool(opposing is not None and ((c.low<=max(opposing.open,opposing.close) and c.close>c.open) if long else (c.high>=min(opposing.open,opposing.close) and c.close<c.open)))
+    mitigation_block_pts=(12 if mitigation_touch else 0)+(8 if bos else 0)+(5 if vol>=1.1 else 0)
+
+    # Premium/discount relative to the prior 50 completed candles' dealing range.
+    dealing= f.iloc[-51:-1]
+    dealing_low=float(dealing.low.min()); dealing_high=float(dealing.high.max()); equilibrium=(dealing_low+dealing_high)/2
+    pd_zone=bool(c.close<=equilibrium if long else c.close>=equilibrium)
+    premium_discount_pts=(15 if pd_zone else 0)+(5 if mss else 0)+(5 if trend else 0)
+
+    # Absorption/exhaustion proxy: high relative volume, small real body, wick rejection and opposing delta.
+    body_ratio=abs(float(c.close-c.open))/max(float(c.high-c.low),1e-12)
+    delta=float(c.delta_base) if pd.notna(c.delta_base) else 0
+    absorption=bool(vol>=1.5 and body_ratio<=.35 and ((c.close>c.open and delta<0) if long else (c.close<c.open and delta>0)))
+    absorption_exhaustion_pts=(15 if absorption else 0)+(5 if (c.close>c.ema20 if long else c.close<c.ema20) else 0)+(5 if pd.notna(c.adx) and c.adx<30 else 0)
+
     return {
         "trend_pullback": clip(trend_pts),
         "vwap_reclaim": clip(vwap_pts),
@@ -278,11 +323,20 @@ def score_side(f: pd.DataFrame, side: str):
         "opening_range_breakout": clip(opening_breakout_pts),
         "oi_price_confirmation": 0.0,
         "funding_extreme_reversal": 0.0,
+        "oi_acceleration": 0.0,
+        "oi_flush_reversal": 0.0,
         "rsi_reset_continuation": clip(rsi_reset_pts),
         "bollinger_squeeze": clip(bollinger_squeeze_pts),
         "support_rejection": clip(support_rejection_pts),
         "volume_climax_reversal": clip(volume_climax_reversal_pts),
         "relative_volume_trend": clip(relative_volume_trend_pts),
+        "turtle_soup": clip(turtle_soup_pts),
+        "equal_level_sweep": clip(equal_level_sweep_pts),
+        "cvd_divergence": clip(cvd_divergence_pts),
+        "breaker_block": clip(breaker_block_pts),
+        "mitigation_block": clip(mitigation_block_pts),
+        "premium_discount": clip(premium_discount_pts),
+        "absorption_exhaustion": clip(absorption_exhaustion_pts),
     }
 
 def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strategies: list[str],
@@ -318,6 +372,10 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 crowded=(premium_rate is not None and ((premium_rate>=0.04 and side=="SHORT") or (premium_rate<=-0.04 and side=="LONG")))
                 parts["oi_price_confirmation"]=25.0 if oi_ok else 0.0
                 parts["funding_extreme_reversal"]=25.0 if crowded else 0.0
+                oi_accel=oi_change is not None and oi_change>=1.0 and ((candle_move>0 and side=="LONG") or (candle_move<0 and side=="SHORT"))
+                oi_flush=oi_change is not None and oi_change<=-1.0 and ((candle_move>0 and side=="LONG") or (candle_move<0 and side=="SHORT"))
+                parts["oi_acceleration"]=25.0 if oi_accel else 0.0
+                parts["oi_flush_reversal"]=25.0 if oi_flush else 0.0
             selected=[k for k in strategies if k in STRATEGIES]
             if not selected: continue
             score=round(sum(parts[k] for k in selected)/(25*len(selected))*100)
@@ -372,7 +430,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     def work(sym):
         actual_quote=next((q for q in ("USDT","USDC","USD") if sym.endswith(q)),quote)
         oi_change=None; oi_value=None
-        if mode=="Futures" and ("oi_price_confirmation" in strategies):
+        if mode=="Futures" and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal")):
             try:
                 oi=get_json(FUT+"/fapi/v1/openInterest",{"symbol":sym},cache_ttl=20)
                 oi_value=float(oi.get("openInterest",0))
