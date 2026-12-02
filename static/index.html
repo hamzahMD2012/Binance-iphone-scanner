@@ -52,8 +52,11 @@ async function pollFeedHealth(){
   for(const [mode,id] of [['Spot','spotFeedState'],['Futures','futuresFeedState']]){
    const x=j.feeds&&j.feeds[mode],el=$(id);if(!el||!x)continue;
    const age=x.age_ms==null?null:Math.max(0,Math.round(x.age_ms/1000));
-   if(!x.connected||x.stale){el.className='feedbad';el.textContent=!x.connected?'Disconnected · '+(x.error||'waiting for data'):'Stale · last update '+(age==null?'unknown':age+'s')+' ago · '+x.symbols+' symbols';}
-   else{el.className='feedok';el.textContent='Live · '+x.symbols+' symbols · updated '+age+'s ago';}
+   const k=x.klines||{}, kAge=k.updated_at?Math.max(0,Math.round((Date.now()-k.updated_at)/1000)):null;
+   const priceText=(!x.connected||x.stale)?(!x.connected?'Price feed disconnected':'Price feed stale · '+(age==null?'unknown':age+'s')):('Prices live · '+x.symbols+' symbols · '+age+'s');
+   const candleText=k.connected?('Candles WS · '+(k.connected_shards||0)+'/'+(k.connections||0)+' connections · '+(k.streams||0)+' streams · '+(kAge==null?'waiting for updates':kAge+'s ago')):('Candles WS connecting · '+(k.streams||0)+' streams');
+   el.className=(!x.connected||x.stale)?'feedbad':'feedok';
+   el.textContent=priceText+' | '+candleText;
   }
  }catch(e){for(const id of ['spotFeedState','futuresFeedState']){const el=$(id);if(el){el.className='feedbad';el.textContent='Health check unavailable';}}}
 }
