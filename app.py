@@ -264,15 +264,27 @@ def v2_scan_start(payload: dict):
 def v2_scan_status(session: str = "full-spot"):
     state=_v2_state(session)
     with V2_SCAN_LOCK: return dict(state)
+@app.on_event("startup")
+def start_public_market_streams():
+    import market_streams
+    market_streams.start()
+
 @app.get("/api/v2/tick")
 def v2_live_tick(mode: str = "Spot", quote_asset: str = "USDT"):
-    now=time.monotonic()
-    if V2_TICK_CACHE["mode"]==mode and V2_TICK_CACHE["quote_asset"]==quote_asset and now-V2_TICK_CACHE["at"]<.8: return {"mode":mode,"quote_asset":quote_asset,"prices":V2_TICK_CACHE["prices"],"cached":True}
-    try:
-        pairs=set(intraday_engine.universe(mode,quote_asset)); prices=[x for x in intraday_engine.live_prices(mode) if x.get("symbol") in pairs]
-        V2_TICK_CACHE.update(at=now,mode=mode,quote_asset=quote_asset,prices=prices)
-        return {"mode":mode,"quote_asset":quote_asset,"prices":prices,"cached":False}
-    except Exception as e: raise HTTPException(502,f"Live price refresh failed: {e}")
+    # Live prices come from one all-market public WebSocket per venue, not
+    # repeated REST ticker polling. A stale feed is reported, never hidden.
+    import market_streams
+    if mode not in ("Spot", "Futures"):
+        raise HTTPException(400, "mode must be Spot or Futures")
+    feed=market_streams.snapshot(mode)
+    quote=quote_asset.upper()
+    prices=feed.get("prices", [])
+    if quote != "ALL":
+        prices=[x for x in prices if x.get("symbol","").endswith(quote)]
+    age_ms=(int(time.time()*1000)-feed["updated_at"]) if feed.get("updated_at") else None
+    return {"mode":mode,"quote_asset":quote,"prices":prices,"source":"websocket",
+            "connected":bool(feed.get("connected")),"updated_at":feed.get("updated_at"),
+            "age_ms":age_ms,"stale":age_ms is None or age_ms>15000,"error":feed.get("error")}
 
 @app.post('/api/scan')
 def api_scan(req:ScanRequest):
