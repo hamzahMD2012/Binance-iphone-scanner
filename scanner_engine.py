@@ -500,7 +500,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     # REST history below seeds the local candle cache on first scan.
     try:
         import candle_streams
-        candle_streams.subscribe_universe(mode,pairs,timeframes)
+        candle_streams.subscribe_universe(mode,pairs,sorted(TIMEFRAMES))
     except Exception:
         pass
     ticks,books,premiums=snapshot(mode)
