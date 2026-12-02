@@ -37,8 +37,18 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
         LAST_REQUEST = time.monotonic()
     r=SESSION.get(url,params=params,timeout=timeout)
     if r.status_code in (418,429):
-        time.sleep(1.5)
-        r=SESSION.get(url,params=params,timeout=timeout)
+        retry_after=r.headers.get("Retry-After")
+        detail=""
+        try:
+            payload=r.json()
+            detail=str(payload.get("msg") or payload.get("message") or "")
+        except Exception:
+            detail=(r.text or "")[:300]
+        if r.status_code == 418:
+            wait=f" Binance Retry-After: {retry_after} seconds." if retry_after else " Wait for Binance to lift the IP restriction before retrying."
+            raise RuntimeError("Binance Futures API returned HTTP 418: this server IP is temporarily banned after rate-limit violations."+wait+(f" Details: {detail}" if detail else ""))
+        wait=f" Retry after {retry_after} seconds." if retry_after else ""
+        raise RuntimeError("Binance API rate limit returned HTTP 429; request stopped to avoid escalating to an IP ban."+wait+(f" Details: {detail}" if detail else ""))
     r.raise_for_status()
     data=r.json()
     if cache_ttl>0:
