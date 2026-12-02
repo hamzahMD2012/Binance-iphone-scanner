@@ -284,6 +284,13 @@ def v2_feed_health():
                       "stale":age is None or age>15000,
                       "symbols":feed.get("symbols",0),
                       "error":feed.get("error")}
+    try:
+        import candle_streams
+        for mode in ("Spot","Futures"):
+            result[mode]["klines"]=candle_streams.health(mode)
+    except Exception as exc:
+        for mode in ("Spot","Futures"):
+            result[mode]["klines"]={"error":str(exc)[:180]}
     return {"source":"public_websocket","read_only":True,"feeds":result}
 
 @app.get("/api/v2/tick")
