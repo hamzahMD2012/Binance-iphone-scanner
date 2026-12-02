@@ -146,8 +146,17 @@ def snapshot(mode: str):
     return ticks, books, premiums
 
 def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False):
-    base, path = (FUT, "/fapi/v1/klines") if mode == "Futures" else (SPOT, "/api/v3/klines")
-    raw = get_json(base + path, {"symbol": symbol, "interval": tf, "limit": 100}, cache_ttl=60 if tf=="1m" else 120)
+    # Use the in-process WebSocket candle cache after REST history has seeded it.
+    # REST remains the controlled bootstrap/fallback when cache history is absent.
+    import candle_streams
+    raw = candle_streams.get_rows(mode, symbol, tf)
+    if not raw or len(raw) < 55:
+        base, path = (FUT, "/fapi/v1/klines") if mode == "Futures" else (SPOT, "/api/v3/klines")
+        raw = get_json(base + path, {"symbol": symbol, "interval": tf, "limit": 100}, cache_ttl=60 if tf=="1m" else 120)
+        if raw:
+            candle_streams.seed(mode, symbol, tf, raw)
+            # Re-read to include any WebSocket update received during the REST call.
+            raw = candle_streams.get_rows(mode, symbol, tf) or raw
     if not raw or len(raw) < 55: return None
     cols = ["time","open","high","low","close","volume","close_time","quote_volume","trades","taker_base","taker_quote","ignore"]
     f = pd.DataFrame(raw, columns=cols)
@@ -487,6 +496,13 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
 def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str], capital: float,
              risk_pct: float, leverage: int, min_score: int, progress=None):
     pairs=universe(mode,quote)
+    # Start bounded kline WebSocket shards for this full active universe.
+    # REST history below seeds the local candle cache on first scan.
+    try:
+        import candle_streams
+        candle_streams.subscribe_universe(mode,pairs,timeframes)
+    except Exception:
+        pass
     ticks,books,premiums=snapshot(mode)
     candidates=[s for s in pairs if s in ticks and s in books]
     results=[]
