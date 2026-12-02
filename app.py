@@ -199,6 +199,7 @@ def all_market_scan_status():
 import scanner_engine as intraday_engine
 V2_SCAN_SESSIONS = {}
 V2_SCAN_LOCK = threading.Lock()
+V2_ACTIVE_SESSION = None
 V2_TICK_CACHE = {"at":0.0,"mode":None,"quote_asset":None,"prices":[]}
 def _v2_state(session):
     if session not in ("full-spot","full-futures","bull-spot","bull-futures"): raise HTTPException(400,"Invalid scan session")
@@ -227,12 +228,16 @@ def v2_scan_start(payload: dict):
     if not strategies or any(x not in intraday_engine.STRATEGIES for x in strategies): raise HTTPException(400,"Choose at least one valid scoring setup")
     min_score=max(0,min(100,int(payload.get("min_score",65)))); capital=max(1.0,float(payload.get("capital",1000)))
     risk_pct=max(.05,min(2.0,float(payload.get("risk_pct",.5)))); leverage=max(1,min(50,int(payload.get("leverage",3))))
+    global V2_ACTIVE_SESSION
     state=_v2_state(session)
     with V2_SCAN_LOCK:
+        if V2_ACTIVE_SESSION is not None:
+            raise HTTPException(409,f"Another market scan is active ({V2_ACTIVE_SESSION}). Shared Binance data service allows one full-universe scan at a time.")
         started=state.get("started_at")
         if state["running"] and started and time.time()*1000-started>45*60*1000: state.update(running=False,done=True,error="Previous scan timed out; start a fresh scan.")
         if state["running"]: raise HTTPException(409,f"{session} scan is already running")
         state.update(running=True,done=False,error=None,progress=0,total=0,mode=mode,session=session,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,started_at=int(time.time()*1000))
+        V2_ACTIVE_SESSION=session
     progress_last={"done":0,"at":0.0}
     def progress(done,total,rows):
         now=time.monotonic()
@@ -247,7 +252,9 @@ def v2_scan_start(payload: dict):
         except Exception as e:
             with V2_SCAN_LOCK: state["error"]=str(e)
         finally:
-            with V2_SCAN_LOCK: state.update(running=False,done=True)
+            with V2_SCAN_LOCK:
+                state.update(running=False,done=True)
+                if V2_ACTIVE_SESSION==session: V2_ACTIVE_SESSION=None
     threading.Thread(target=worker,name="binance-"+session,daemon=True).start()
     return {"started":True,"mode":mode,"session":session,"quote_asset":quote,"timeframes":tfs,"strategies":strategies,"message":"Scanning this market/session independently."}
 @app.get("/api/v2/scan/status")
