@@ -15,7 +15,7 @@ jobs:
       - name: Install runtime dependencies
         run: python -m pip install fastapi uvicorn pandas numpy requests pydantic websocket-client
       - name: Compile backend modules
-        run: python -m py_compile app.py scanner_engine.py scanner_additions.py market_streams.py
+        run: python -m py_compile app.py scanner_engine.py scanner_additions.py market_streams.py candle_streams.py
       - name: Import application
         run: python -c "import app, scanner_engine; print('scanner imports OK')"
       - name: Run scoring unit tests
