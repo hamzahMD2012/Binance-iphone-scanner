@@ -19,7 +19,7 @@ MAX_ROWS = 120
 LOCK = threading.RLock()
 CACHE: dict[tuple[str,str,str], list[list[Any]]] = {}
 STATUS: dict[str,dict[str,Any]] = {
-    "Spot":{"connected":False,"connections":0,"streams":0,"updated_at":None,"error":None},
+    "Spot":{"connected":False,"connections":0,"connected_shards":0,"streams":0,"updated_at":None,"error":None},
     "Futures":{"connected":False,"connections":0,"streams":0,"updated_at":None,"error":None},
 }
 THREADS: list[threading.Thread] = []
@@ -58,11 +58,15 @@ def _shard_worker(mode: str, streams: list[str], shard_no: int):
     backoff=5
     while True:
         timer=None
+        is_open=False
         def on_open(ws):
-            nonlocal backoff,timer
+            nonlocal backoff,timer,is_open
             backoff=5
             with LOCK:
-                STATUS[mode]["connected"]=True
+                if not is_open:
+                    STATUS[mode]["connected_shards"] += 1
+                    is_open=True
+                STATUS[mode]["connected"]=STATUS[mode]["connected_shards"] > 0
                 STATUS[mode]["error"]=None
             # One control message per shard; comfortably below Binance's
             # incoming-message limit. Keep each connection below 1024 streams.
@@ -82,16 +86,20 @@ def _shard_worker(mode: str, streams: list[str], shard_no: int):
             with LOCK:
                 STATUS[mode]["error"]=str(error)[:220]
         def on_close(_ws,_code,_msg):
+            nonlocal is_open
             if timer: timer.cancel()
             with LOCK:
-                STATUS[mode]["connected"]=False
+                if is_open:
+                    STATUS[mode]["connected_shards"]=max(0,STATUS[mode]["connected_shards"]-1)
+                    is_open=False
+                STATUS[mode]["connected"]=STATUS[mode]["connected_shards"] > 0
         try:
             app=websocket.WebSocketApp(base,on_open=on_open,on_message=on_message,
                                        on_error=on_error,on_close=on_close)
             app.run_forever(ping_interval=15,ping_timeout=10,reconnect=0)
         except Exception as exc:
             with LOCK: STATUS[mode]["error"]=str(exc)[:220]
-        with LOCK: STATUS[mode]["connected"]=False
+        with LOCK: STATUS[mode]["connected"]=STATUS[mode]["connected_shards"] > 0
         time.sleep(min(backoff,300)*random.uniform(.8,1.2))
         backoff=min(backoff*2,300)
 
