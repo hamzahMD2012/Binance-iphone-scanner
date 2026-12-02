@@ -26,14 +26,24 @@ HTTP_CACHE_LOCK = threading.Lock()
 HTTP_CACHE_MAX = 6000
 
 def _request_weight(url: str, params: dict | None = None) -> int:
-    path=url.split("?",1)[0]
+    """Conservative IP-weight estimates for the public endpoints used here."""
+    from urllib.parse import urlparse
+    path=urlparse(url).path
+    p=params or {}
+    symbol=bool(p.get("symbol"))
     if path.endswith("/exchangeInfo"): return 1
-    if path.endswith("/ticker/24hr"): return 40 if not params else 1
-    if path.endswith("/ticker/bookTicker"): return 5 if not params else 1
-    if path.endswith("/premiumIndex"): return 10 if not params else 1
-    if path.endswith("/klines"): return 2
+    if path.endswith("/ticker/24hr"):
+        if "/api/v3/" in path: return 80 if not p else (40 if len(p.get("symbols", [])) > 20 else 2)
+        return 40 if not symbol else 1
+    if path.endswith("/ticker/bookTicker"):
+        if "/api/v3/" in path: return 4 if not p else 2
+        return 5 if not symbol else 2
+    if path.endswith("/premiumIndex"): return 10 if not symbol else 1
+    if path.endswith("/klines"): return 2 if "/api/v3/" in path else 1
     if path.endswith("/openInterestHist"): return 1
-    return 1
+    if path.endswith("/openInterest"): return 1
+    if path.endswith("/ticker/price"): return 2 if not symbol else 1
+    return 2
 
 def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: float = 0):
     global LAST_REQUEST
@@ -43,8 +53,8 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
         with HTTP_CACHE_LOCK:
             hit=HTTP_CACHE.get(key)
             if hit and now-hit[0]<cache_ttl: return hit[1]
-    # Global weighted request scheduler shared by every scan session and worker.
-    # Target 900 request-weight units/minute, leaving headroom below Binance limits.
+    # Process-wide weighted scheduler shared by V2 and legacy app routes.
+    # Keep the configured ceiling conservative; Binance's limits are IP-wide.
     global NEXT_REQUEST_AT, RATE_LIMIT_UNTIL, LAST_WEIGHT_HEADERS
     weight=_request_weight(url,params)
     interval=60.0*weight/TARGET_WEIGHT_PER_MINUTE
@@ -61,7 +71,16 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
     r=SESSION.get(url,params=params,timeout=timeout)
     with REQUEST_LOCK:
         LAST_WEIGHT_HEADERS={k:v for k,v in r.headers.items() if k.lower().startswith("x-mbx-used-weight")}
-    if r.status_code in (418,429):
+        # Headers include usage from every service sharing this public IP.
+        for hk,hv in LAST_WEIGHT_HEADERS.items():
+            if hk.lower().endswith("1m"):
+                try:
+                    if int(hv) >= 1800:
+                        RATE_LIMIT_UNTIL=max(RATE_LIMIT_UNTIL,time.monotonic()+60)
+                        NEXT_REQUEST_AT=max(NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
+                except (TypeError,ValueError):
+                    pass
+    if r.status_code in (403,418,429):
         retry_after=r.headers.get("Retry-After")
         try: wait_seconds=max(1,int(float(retry_after))) if retry_after else (300 if r.status_code==418 else 60)
         except (TypeError,ValueError): wait_seconds=300 if r.status_code==418 else 60
@@ -74,7 +93,7 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
             detail=str(payload.get("msg") or payload.get("message") or "")
         except Exception:
             detail=(r.text or "")[:300]
-        kind="IP BAN (418)" if r.status_code==418 else "RATE LIMIT (429)"
+        kind=("WAF BLOCK (403)" if r.status_code==403 else "IP BAN (418)" if r.status_code==418 else "RATE LIMIT (429)")
         raise RuntimeError(f"Binance {kind}: all scanner requests paused for at least {wait_seconds}s in accordance with Retry-After. No automatic retry will be sent. "+detail)
     r.raise_for_status()
     data=r.json()
