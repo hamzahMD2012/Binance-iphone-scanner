@@ -18,7 +18,9 @@ CACHE: dict[tuple[str,str], tuple[float,list[str]]] = {}
 CACHE_LOCK = threading.Lock()
 REQUEST_LOCK = threading.Lock()
 NEXT_REQUEST_AT = 0.0
-TARGET_WEIGHT_PER_MINUTE = 900
+RATE_LIMIT_UNTIL = 0.0
+LAST_WEIGHT_HEADERS = {}
+TARGET_WEIGHT_PER_MINUTE = 600
 HTTP_CACHE: dict[tuple[str,str], tuple[float,Any]] = {}
 HTTP_CACHE_LOCK = threading.Lock()
 HTTP_CACHE_MAX = 6000
@@ -43,28 +45,37 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
             if hit and now-hit[0]<cache_ttl: return hit[1]
     # Global weighted request scheduler shared by every scan session and worker.
     # Target 900 request-weight units/minute, leaving headroom below Binance limits.
-    global NEXT_REQUEST_AT
+    global NEXT_REQUEST_AT, RATE_LIMIT_UNTIL, LAST_WEIGHT_HEADERS
     weight=_request_weight(url,params)
     interval=60.0*weight/TARGET_WEIGHT_PER_MINUTE
-    with REQUEST_LOCK:
-        scheduled=max(time.monotonic(),NEXT_REQUEST_AT)
-        NEXT_REQUEST_AT=scheduled+interval
-    delay=scheduled-time.monotonic()
-    if delay>0: time.sleep(delay)
+    while True:
+        with REQUEST_LOCK:
+            now=time.monotonic()
+            scheduled=max(now,NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
+            NEXT_REQUEST_AT=scheduled+interval
+        delay=scheduled-time.monotonic()
+        if delay>0: time.sleep(delay)
+        with REQUEST_LOCK:
+            if time.monotonic() >= RATE_LIMIT_UNTIL and time.monotonic() >= scheduled:
+                break
     r=SESSION.get(url,params=params,timeout=timeout)
+    with REQUEST_LOCK:
+        LAST_WEIGHT_HEADERS={k:v for k,v in r.headers.items() if k.lower().startswith("x-mbx-used-weight")}
     if r.status_code in (418,429):
         retry_after=r.headers.get("Retry-After")
+        try: wait_seconds=max(1,int(float(retry_after))) if retry_after else (300 if r.status_code==418 else 60)
+        except (TypeError,ValueError): wait_seconds=300 if r.status_code==418 else 60
+        with REQUEST_LOCK:
+            RATE_LIMIT_UNTIL=max(RATE_LIMIT_UNTIL,time.monotonic()+wait_seconds)
+            NEXT_REQUEST_AT=max(NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
         detail=""
         try:
             payload=r.json()
             detail=str(payload.get("msg") or payload.get("message") or "")
         except Exception:
             detail=(r.text or "")[:300]
-        if r.status_code == 418:
-            wait=f" Binance Retry-After: {retry_after} seconds." if retry_after else " Wait for Binance to lift the IP restriction before retrying."
-            raise RuntimeError("Binance Futures API returned HTTP 418: this server IP is temporarily banned after rate-limit violations."+wait+(f" Details: {detail}" if detail else ""))
-        wait=f" Retry after {retry_after} seconds." if retry_after else ""
-        raise RuntimeError("Binance API rate limit returned HTTP 429; request stopped to avoid escalating to an IP ban."+wait+(f" Details: {detail}" if detail else ""))
+        kind="IP BAN (418)" if r.status_code==418 else "RATE LIMIT (429)"
+        raise RuntimeError(f"Binance {kind}: all scanner requests paused for at least {wait_seconds}s in accordance with Retry-After. No automatic retry will be sent. "+detail)
     r.raise_for_status()
     data=r.json()
     if cache_ttl>0:
