@@ -17,10 +17,21 @@ SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.1"})
 CACHE: dict[tuple[str,str], tuple[float,list[str]]] = {}
 CACHE_LOCK = threading.Lock()
 REQUEST_LOCK = threading.Lock()
-LAST_REQUEST = 0.0
+NEXT_REQUEST_AT = 0.0
+TARGET_WEIGHT_PER_MINUTE = 900
 HTTP_CACHE: dict[tuple[str,str], tuple[float,Any]] = {}
 HTTP_CACHE_LOCK = threading.Lock()
 HTTP_CACHE_MAX = 6000
+
+def _request_weight(url: str, params: dict | None = None) -> int:
+    path=url.split("?",1)[0]
+    if path.endswith("/exchangeInfo"): return 1
+    if path.endswith("/ticker/24hr"): return 40 if not params else 1
+    if path.endswith("/ticker/bookTicker"): return 5 if not params else 1
+    if path.endswith("/premiumIndex"): return 10 if not params else 1
+    if path.endswith("/klines"): return 2
+    if path.endswith("/openInterestHist"): return 1
+    return 1
 
 def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: float = 0):
     global LAST_REQUEST
@@ -30,11 +41,16 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
         with HTTP_CACHE_LOCK:
             hit=HTTP_CACHE.get(key)
             if hit and now-hit[0]<cache_ttl: return hit[1]
-    # Smooth request rate instead of serializing every worker behind a long delay.
+    # Global weighted request scheduler shared by every scan session and worker.
+    # Target 900 request-weight units/minute, leaving headroom below Binance limits.
+    global NEXT_REQUEST_AT
+    weight=_request_weight(url,params)
+    interval=60.0*weight/TARGET_WEIGHT_PER_MINUTE
     with REQUEST_LOCK:
-        wait = 0.025 - (time.monotonic() - LAST_REQUEST)
-        if wait > 0: time.sleep(wait)
-        LAST_REQUEST = time.monotonic()
+        scheduled=max(time.monotonic(),NEXT_REQUEST_AT)
+        NEXT_REQUEST_AT=scheduled+interval
+    delay=scheduled-time.monotonic()
+    if delay>0: time.sleep(delay)
     r=SESSION.get(url,params=params,timeout=timeout)
     if r.status_code in (418,429):
         retry_after=r.headers.get("Retry-After")
@@ -64,19 +80,19 @@ def universe(mode: str, quote: str):
     key = (mode, quote); now = time.time()
     with CACHE_LOCK:
         hit = CACHE.get(key)
-        if hit and now-hit[0] < 300: return list(hit[1])
+        if hit and now-hit[0] < 1800: return list(hit[1])
     if quote == "ALL":
         assets = ("USDT","USDC","USD") if mode == "Spot" else ("USDT","USDC")
         pairs = sorted(set(sym for asset in assets for sym in universe(mode,asset)))
     elif mode == "Spot":
-        data = get_json(SPOT + "/api/v3/exchangeInfo", cache_ttl=300)
+        data = get_json(SPOT + "/api/v3/exchangeInfo", cache_ttl=1800)
         pairs = [x["symbol"] for x in data.get("symbols", [])
                  if x.get("status") == "TRADING" and x.get("quoteAsset") == quote
                  and x.get("isSpotTradingAllowed", True)
                  and (not x.get("permissions") or "SPOT" in x.get("permissions", []))
                  and not any(x.get("baseAsset","").endswith(s) for s in ("UP","DOWN","BULL","BEAR"))]
     else:
-        data = get_json(FUT + "/fapi/v1/exchangeInfo", cache_ttl=300)
+        data = get_json(FUT + "/fapi/v1/exchangeInfo", cache_ttl=1800)
         pairs = [x["symbol"] for x in data.get("symbols", [])
                  if x.get("status") == "TRADING" and x.get("contractType") == "PERPETUAL"
                  and x.get("quoteAsset") == quote]
@@ -87,21 +103,21 @@ def universe(mode: str, quote: str):
 def snapshot(mode: str):
     base = FUT if mode == "Futures" else SPOT
     path = "/fapi/v1" if mode == "Futures" else "/api/v3"
-    tick = get_json(base + path + "/ticker/24hr", cache_ttl=5)
-    book = get_json(base + path + "/ticker/bookTicker", cache_ttl=2)
+    tick = get_json(base + path + "/ticker/24hr", cache_ttl=15)
+    book = get_json(base + path + "/ticker/bookTicker", cache_ttl=15)
     ticks = {x["symbol"]: x for x in tick}
     books = {x["symbol"]: x for x in book}
     premiums = {}
     if mode == "Futures":
         try:
-            premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex", cache_ttl=5)}
+            premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex", cache_ttl=15)}
         except Exception:
             pass
     return ticks, books, premiums
 
 def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False):
     base, path = (FUT, "/fapi/v1/klines") if mode == "Futures" else (SPOT, "/api/v3/klines")
-    raw = get_json(base + path, {"symbol": symbol, "interval": tf, "limit": 100}, cache_ttl=12 if tf=="1m" else 35)
+    raw = get_json(base + path, {"symbol": symbol, "interval": tf, "limit": 100}, cache_ttl=60 if tf=="1m" else 120)
     if not raw or len(raw) < 55: return None
     cols = ["time","open","high","low","close","volume","close_time","quote_volume","trades","taker_base","taker_quote","ignore"]
     f = pd.DataFrame(raw, columns=cols)
@@ -449,9 +465,9 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         oi_change=None; oi_value=None
         if mode=="Futures" and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal")):
             try:
-                oi=get_json(FUT+"/fapi/v1/openInterest",{"symbol":sym},cache_ttl=20)
+                oi=get_json(FUT+"/fapi/v1/openInterest",{"symbol":sym},cache_ttl=60)
                 oi_value=float(oi.get("openInterest",0))
-                hist=get_json(FUT+"/futures/data/openInterestHist",{"symbol":sym,"period":"5m","limit":2},cache_ttl=60)
+                hist=get_json(FUT+"/futures/data/openInterestHist",{"symbol":sym,"period":"5m","limit":2},cache_ttl=120)
                 if len(hist)>=2 and float(hist[-2].get("sumOpenInterest",0))>0:
                     oi_change=(float(hist[-1]["sumOpenInterest"])/float(hist[-2]["sumOpenInterest"])-1)*100
             except Exception:
@@ -463,7 +479,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 row["open_interest_notional"]=oi_value*float(row["mark_price"] or row["price"])
         return rows
     # Bounded workers + shared throttle; progress updates as every pair completes.
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         futures={pool.submit(work,s):s for s in candidates}
         done=0
         for future in as_completed(futures):
