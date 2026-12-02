@@ -269,6 +269,23 @@ def start_public_market_streams():
     import market_streams
     market_streams.start()
 
+@app.get("/api/v2/feed-health")
+def v2_feed_health():
+    # Local in-memory status only; this endpoint makes no Binance request.
+    import market_streams
+    now=int(time.time()*1000)
+    result={}
+    for mode in ("Spot","Futures"):
+        feed=market_streams.snapshot(mode)
+        updated=feed.get("updated_at")
+        age=(now-updated) if updated else None
+        result[mode]={"connected":bool(feed.get("connected")),
+                      "updated_at":updated,"age_ms":age,
+                      "stale":age is None or age>15000,
+                      "symbols":feed.get("symbols",0),
+                      "error":feed.get("error")}
+    return {"source":"public_websocket","read_only":True,"feeds":result}
+
 @app.get("/api/v2/tick")
 def v2_live_tick(mode: str = "Spot", quote_asset: str = "USDT"):
     # Live prices come from one all-market public WebSocket per venue, not
