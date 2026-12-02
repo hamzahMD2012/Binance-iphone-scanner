@@ -30,7 +30,10 @@ class ScanRequest(BaseModel):
     quote_asset:str='USDT'
 
 def fetch_json(url,params=None,timeout=12):
-    r=S.get(url,params=params,timeout=timeout); r.raise_for_status(); return r.json()
+    # Route every legacy scan/monitor request through the same process-wide
+    # Binance IP-weight scheduler used by the V2 scanner.
+    import scanner_engine
+    return scanner_engine.get_json(url,params=params,timeout=timeout,cache_ttl=2)
 
 def candles(mode,symbol,interval,limit):
     base=FUT if mode=='Futures' else SPOT
