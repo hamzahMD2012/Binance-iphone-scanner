@@ -153,9 +153,6 @@ SCAN_ALL_LOCK = threading.Lock()
 
 @app.get('/api/symbols')
 def api_symbols(mode: str = 'Futures', quote_asset: str = 'USDT'):
-    if intraday_engine.rest_health()["blocked"]:
-        h=intraday_engine.rest_health()
-        raise HTTPException(503, f"Binance REST temporarily paused (HTTP {h['status']}); retry in {h['retry_in_seconds']}s.")
     if discover_symbols is None: raise HTTPException(503, 'Dynamic symbol discovery unavailable')
     try:
         items = discover_symbols(mode, quote_asset)
