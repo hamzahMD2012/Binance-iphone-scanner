@@ -28,6 +28,40 @@ LIVE_CONTEXT = {}
 LIVE_CONTEXT_LOCK = threading.Lock()
 LIVE_LAST_CALC = {}
 
+# Process-wide REST circuit breaker: a Binance restriction must stop BOTH
+# full-market and Bullseye workflows before they can add more IP-level load.
+REST_BLOCKED_UNTIL = 0.0
+REST_BLOCK_STATUS = None
+REST_BLOCK_REASON = None
+REST_BLOCKED_AT = None
+REST_LAST_ENDPOINT = None
+REST_LAST_STATUS = None
+REST_LAST_REQUEST_AT = None
+REST_CIRCUIT_LOCK = threading.Lock()
+
+class BinanceRestBlocked(RuntimeError):
+    pass
+
+def rest_health():
+    now = time.time()
+    with REST_CIRCUIT_LOCK:
+        until = REST_BLOCKED_UNTIL
+        return {"blocked": now < until, "blocked_until": int(until * 1000) if until else None,
+                "retry_in_seconds": max(0, int(until - now)), "status": REST_BLOCK_STATUS,
+                "reason": REST_BLOCK_REASON, "blocked_at": REST_BLOCKED_AT,
+                "last_endpoint": REST_LAST_ENDPOINT, "last_status": REST_LAST_STATUS,
+                "last_request_at": REST_LAST_REQUEST_AT,
+                "policy": "All Binance REST requests pause after HTTP 403/418/429; cached data and WebSocket feeds remain available."}
+
+def _assert_rest_available():
+    health = rest_health()
+    if health["blocked"]:
+        raise BinanceRestBlocked(
+            f"Binance REST circuit breaker is OPEN (HTTP {health['status']}). "
+            f"All REST requests are paused for {health['retry_in_seconds']} more seconds. "
+            f"WebSocket feeds and cached data may still be available."
+        )
+
 def _request_weight(url: str, params: dict | None = None) -> int:
     """Conservative IP-weight estimates for the public endpoints used here."""
     from urllib.parse import urlparse
@@ -49,32 +83,40 @@ def _request_weight(url: str, params: dict | None = None) -> int:
     return 2
 
 def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: float = 0):
-    global LAST_REQUEST
+    global NEXT_REQUEST_AT, RATE_LIMIT_UNTIL, LAST_WEIGHT_HEADERS
+    global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON
+    global REST_BLOCKED_AT, REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
     key=(url,repr(sorted((params or {}).items())))
     now=time.monotonic()
     if cache_ttl>0:
         with HTTP_CACHE_LOCK:
             hit=HTTP_CACHE.get(key)
             if hit and now-hit[0]<cache_ttl: return hit[1]
-    # Process-wide weighted scheduler shared by V2 and legacy app routes.
-    # Keep the configured ceiling conservative; Binance's limits are IP-wide.
-    global NEXT_REQUEST_AT, RATE_LIMIT_UNTIL, LAST_WEIGHT_HEADERS
+    _assert_rest_available()
     weight=_request_weight(url,params)
     interval=60.0*weight/TARGET_WEIGHT_PER_MINUTE
     while True:
+        _assert_rest_available()
         with REQUEST_LOCK:
             now=time.monotonic()
             scheduled=max(now,NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
             NEXT_REQUEST_AT=scheduled+interval
         delay=scheduled-time.monotonic()
         if delay>0: time.sleep(delay)
+        _assert_rest_available()
         with REQUEST_LOCK:
             if time.monotonic() >= RATE_LIMIT_UNTIL and time.monotonic() >= scheduled:
                 break
-    r=SESSION.get(url,params=params,timeout=timeout)
+    # Recheck immediately before sending: another worker may have tripped the
+    # breaker while this request was waiting in the weighted queue.
+    _assert_rest_available()
+    try:
+        r=SESSION.get(url,params=params,timeout=timeout)
+    except requests.RequestException:
+        raise
+    endpoint=url.split("?",1)[0]
     with REQUEST_LOCK:
         LAST_WEIGHT_HEADERS={k:v for k,v in r.headers.items() if k.lower().startswith("x-mbx-used-weight")}
-        # Headers include usage from every service sharing this public IP.
         for hk,hv in LAST_WEIGHT_HEADERS.items():
             if hk.lower().endswith("1m"):
                 try:
@@ -85,11 +127,10 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
                     pass
     if r.status_code in (403,418,429):
         retry_after=r.headers.get("Retry-After")
-        try: wait_seconds=max(1,int(float(retry_after))) if retry_after else (300 if r.status_code==418 else 60)
-        except (TypeError,ValueError): wait_seconds=300 if r.status_code==418 else 60
-        with REQUEST_LOCK:
-            RATE_LIMIT_UNTIL=max(RATE_LIMIT_UNTIL,time.monotonic()+wait_seconds)
-            NEXT_REQUEST_AT=max(NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
+        try:
+            wait_seconds=max(1,int(float(retry_after))) if retry_after else (900 if r.status_code==418 else 300)
+        except (TypeError,ValueError):
+            wait_seconds=900 if r.status_code==418 else 300
         detail=""
         try:
             payload=r.json()
@@ -97,7 +138,26 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
         except Exception:
             detail=(r.text or "")[:300]
         kind=("WAF BLOCK (403)" if r.status_code==403 else "IP BAN (418)" if r.status_code==418 else "RATE LIMIT (429)")
-        raise RuntimeError(f"Binance {kind}: all scanner requests paused for at least {wait_seconds}s in accordance with Retry-After. No automatic retry will be sent. "+detail)
+        reason=f"Binance {kind}: {detail}".strip()
+        with REST_CIRCUIT_LOCK:
+            REST_BLOCKED_UNTIL=max(REST_BLOCKED_UNTIL,time.time()+wait_seconds)
+            REST_BLOCK_STATUS=r.status_code
+            REST_BLOCK_REASON=reason
+            REST_BLOCKED_AT=int(time.time()*1000)
+            REST_LAST_ENDPOINT=endpoint
+            REST_LAST_STATUS=r.status_code
+            REST_LAST_REQUEST_AT=int(time.time()*1000)
+        with REQUEST_LOCK:
+            RATE_LIMIT_UNTIL=max(RATE_LIMIT_UNTIL,time.monotonic()+wait_seconds)
+            NEXT_REQUEST_AT=max(NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
+        raise BinanceRestBlocked(
+            f"{reason}. All scanner REST requests are paused for at least {wait_seconds}s; "
+            "no automatic retries will be sent."
+        )
+    with REST_CIRCUIT_LOCK:
+        REST_LAST_ENDPOINT=endpoint
+        REST_LAST_STATUS=r.status_code
+        REST_LAST_REQUEST_AT=int(time.time()*1000)
     r.raise_for_status()
     data=r.json()
     if cache_ttl>0:
@@ -540,6 +600,8 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 hist=get_json(FUT+"/futures/data/openInterestHist",{"symbol":sym,"period":"5m","limit":2},cache_ttl=120)
                 if len(hist)>=2 and float(hist[-2].get("sumOpenInterest",0))>0:
                     oi_change=(float(hist[-1]["sumOpenInterest"])/float(hist[-2]["sumOpenInterest"])-1)*100
+            except BinanceRestBlocked:
+                raise
             except Exception:
                 pass
         with LIVE_CONTEXT_LOCK:
