@@ -563,3 +563,56 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
 def live_prices(mode: str):
     base,path=(FUT,"/fapi/v1/ticker/price") if mode=="Futures" else (SPOT,"/api/v3/ticker/price")
     return get_json(base+path)
+
+
+def live_recalculate(mode: str, max_symbols: int = 60):
+    """Throttled, REST-free provisional scoring from fresh cached WS candles."""
+    now = time.monotonic()
+    with LIVE_CONTEXT_LOCK:
+        ctx = LIVE_CONTEXT.get(mode)
+        if not ctx:
+            return {"signals": [], "updated_at": None, "status": "no_scan_context"}
+        previous = LIVE_LAST_CALC.get(mode, 0.0)
+        if now - previous < 1.0:
+            return {"signals": [], "updated_at": None, "status": "throttled"}
+        LIVE_LAST_CALC[mode] = now
+        quote = ctx["quote"]
+        timeframes = list(ctx["timeframes"])
+        strategies = list(ctx["strategies"])
+        capital, risk_pct, leverage, min_score = ctx["capital"], ctx["risk_pct"], ctx["leverage"], ctx["min_score"]
+        ticks = {k: dict(v) for k, v in ctx["ticks"].items()}
+        books = {k: dict(v) for k, v in ctx["books"].items()}
+        premiums = {k: dict(v) for k, v in ctx["premiums"].items()}
+        symbols = list(ctx["symbols"])
+    try:
+        import market_streams
+        feed = market_streams.snapshot(mode)
+        stamp = int(time.time() * 1000)
+        if not feed.get("connected") or not feed.get("updated_at") or stamp - feed["updated_at"] > 15000:
+            return {"signals": [], "updated_at": stamp, "status": "stale_price_feed"}
+        live_prices = {x.get("symbol"): x for x in feed.get("prices", [])}
+    except Exception:
+        return {"signals": [], "updated_at": int(time.time() * 1000), "status": "price_feed_unavailable"}
+    ranked = sorted(symbols, key=lambda s: float(ticks.get(s, {}).get("quoteVolume", 0) or 0), reverse=True)[:max_symbols]
+    output = []
+    for symbol in ranked:
+        live = live_prices.get(symbol)
+        if not live or not live.get("price") or stamp - int(live.get("received_at") or 0) > 15000:
+            continue
+        tick = ticks[symbol]
+        tick["lastPrice"] = live["price"]
+        actual_quote = next((q for q in ("USDT", "USDC", "USD") if symbol.endswith(q)), quote)
+        try:
+            rows = scan_pair(mode, actual_quote, symbol, timeframes, strategies, tick, books[symbol],
+                             premiums.get(symbol, {}), capital, risk_pct, leverage, min_score,
+                             allow_rest=False, include_forming=True)
+            for row in rows:
+                row["signal_stage"] = "PROVISIONAL_INTRABAR"
+                row["signal_note"] = "Provisional live score using the forming candle; confirm at candle close."
+                row["updated_at"] = stamp
+            output.extend(rows)
+        except Exception:
+            continue
+    output.sort(key=lambda x: (x.get("qualified", False), x.get("score", 0), x.get("quote_volume_24h", 0)), reverse=True)
+    return {"signals": output, "updated_at": int(time.time() * 1000), "status": "ok",
+            "provisional": True, "symbols_recalculated": len(ranked), "rest_requests": 0}
