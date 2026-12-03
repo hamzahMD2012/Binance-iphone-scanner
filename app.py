@@ -233,13 +233,31 @@ def v2_scan_start(payload: dict):
     risk_pct=max(.05,min(2.0,float(payload.get("risk_pct",.5)))); leverage=max(1,min(50,int(payload.get("leverage",3))))
     global V2_ACTIVE_SESSION
     state=_v2_state(session)
+    now_ms=int(time.time()*1000)
+    scan_token=str(now_ms)+"-"+str(time.time_ns())
     with V2_SCAN_LOCK:
+        # Recover abandoned scans before checking the global one-scan lock.
+        # A scan is stale after 15 minutes without progress, or 45 minutes total.
         if V2_ACTIVE_SESSION is not None:
-            raise HTTPException(409,f"Another market scan is active ({V2_ACTIVE_SESSION}). Shared Binance data service allows one full-universe scan at a time.")
-        started=state.get("started_at")
-        if state["running"] and started and time.time()*1000-started>45*60*1000: state.update(running=False,done=True,error="Previous scan timed out; start a fresh scan.")
-        if state["running"]: raise HTTPException(409,f"{session} scan is already running")
-        state.update(running=True,done=False,error=None,progress=0,total=0,mode=mode,session=session,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,started_at=int(time.time()*1000))
+            active=V2_SCAN_SESSIONS.get(V2_ACTIVE_SESSION)
+            if active and active.get("running"):
+                last=active.get("last_progress_at") or active.get("started_at") or now_ms
+                started=active.get("started_at") or now_ms
+                if now_ms-last>15*60*1000 or now_ms-started>45*60*1000:
+                    active.update(running=False,done=True,error="Scan timed out or stopped reporting progress. Start a new scan.",finished_at=now_ms)
+                    V2_ACTIVE_SESSION=None
+            else:
+                V2_ACTIVE_SESSION=None
+        if V2_ACTIVE_SESSION is not None:
+            raise HTTPException(409,f"Another market scan is active ({V2_ACTIVE_SESSION}). Wait for it to finish or for its timeout recovery.")
+        if state["running"]:
+            last=state.get("last_progress_at") or state.get("started_at") or now_ms
+            started=state.get("started_at") or now_ms
+            if now_ms-last>15*60*1000 or now_ms-started>45*60*1000:
+                state.update(running=False,done=True,error="Previous scan timed out or stopped reporting progress. Start a fresh scan.",finished_at=now_ms)
+            else:
+                raise HTTPException(409,f"{session} scan is already running")
+        state.update(running=True,done=False,error=None,progress=0,total=0,mode=mode,session=session,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,started_at=now_ms,last_progress_at=now_ms,scan_token=scan_token,finished_at=None)
         V2_ACTIVE_SESSION=session
     progress_last={"done":0,"at":0.0}
     def progress(done,total,rows):
@@ -247,17 +265,23 @@ def v2_scan_start(payload: dict):
         if done<total and done-progress_last["done"]<10 and now-progress_last["at"]<1.5: return
         progress_last.update(done=done,at=now)
         top=sorted((x for x in rows if not x.get("error")),key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)[:1200]
-        with V2_SCAN_LOCK: state.update(progress=done,total=total,signals=top)
+        with V2_SCAN_LOCK:
+            if state.get("scan_token")==scan_token and state.get("running"):
+                state.update(progress=done,total=total,signals=top,last_progress_at=int(time.time()*1000))
     def worker():
         try:
             result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress)
-            with V2_SCAN_LOCK: state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],generated_at=result["generated_at"])
+            with V2_SCAN_LOCK:
+                if state.get("scan_token")==scan_token:
+                    state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],generated_at=result["generated_at"],last_progress_at=int(time.time()*1000))
         except Exception as e:
-            with V2_SCAN_LOCK: state["error"]=str(e)
+            with V2_SCAN_LOCK:
+                if state.get("scan_token")==scan_token: state["error"]=str(e)
         finally:
             with V2_SCAN_LOCK:
-                state.update(running=False,done=True)
-                if V2_ACTIVE_SESSION==session: V2_ACTIVE_SESSION=None
+                if state.get("scan_token")==scan_token:
+                    state.update(running=False,done=True,finished_at=int(time.time()*1000))
+                    if V2_ACTIVE_SESSION==session: V2_ACTIVE_SESSION=None
     threading.Thread(target=worker,name="binance-"+session,daemon=True).start()
     return {"started":True,"mode":mode,"session":session,"quote_asset":quote,"timeframes":tfs,"strategies":strategies,"message":"Scanning this market/session independently."}
 @app.get("/api/v2/scan/status")
