@@ -204,6 +204,8 @@ def snapshot(mode: str):
     if mode == "Futures":
         try:
             premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex", cache_ttl=15)}
+        except BinanceRestBlocked:
+            raise
         except Exception:
             pass
     return ticks, books, premiums
@@ -600,6 +602,8 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 hist=get_json(FUT+"/futures/data/openInterestHist",{"symbol":sym,"period":"5m","limit":2},cache_ttl=120)
                 if len(hist)>=2 and float(hist[-2].get("sumOpenInterest",0))>0:
                     oi_change=(float(hist[-1]["sumOpenInterest"])/float(hist[-2]["sumOpenInterest"])-1)*100
+            except BinanceRestBlocked:
+                raise
             except BinanceRestBlocked:
                 raise
             except Exception:
