@@ -519,7 +519,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         pass
     candidates=[s for s in pairs if s in ticks and s in books]
     with LIVE_CONTEXT_LOCK:
-        LIVE_CONTEXT[mode] = {"quote":quote,"timeframes":list(timeframes),"strategies":list(strategies),"capital":capital,"risk_pct":risk_pct,"leverage":leverage,"min_score":min_score,"ticks":{s:dict(ticks[s]) for s in candidates},"books":{s:dict(books[s]) for s in candidates},"premiums":{s:dict(premiums.get(s,{}) or {}) for s in candidates},"symbols":list(candidates)}
+        LIVE_CONTEXT[mode] = {"quote":quote,"timeframes":list(timeframes),"strategies":list(strategies),"capital":capital,"risk_pct":risk_pct,"leverage":leverage,"min_score":min_score,"ticks":{s:dict(ticks[s]) for s in candidates},"books":{s:dict(books[s]) for s in candidates},"premiums":{s:dict(premiums.get(s,{}) or {}) for s in candidates},"oi_changes":{},"symbols":list(candidates)}
     # Rank candle subscriptions by 24h quote volume. Full scan coverage remains;
     # symbols outside the bounded WS subset use shared, rate-limited REST fallback.
     try:
@@ -541,6 +541,8 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                     oi_change=(float(hist[-1]["sumOpenInterest"])/float(hist[-2]["sumOpenInterest"])-1)*100
             except Exception:
                 pass
+        with LIVE_CONTEXT_LOCK:
+            if mode in LIVE_CONTEXT: LIVE_CONTEXT[mode]["oi_changes"][sym]=oi_change
         rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score,oi_change)
         for row in rows:
             if mode=="Futures" and oi_value is not None:
@@ -584,6 +586,7 @@ def live_recalculate(mode: str, max_symbols: int = 60):
         books = {k: dict(v) for k, v in ctx["books"].items()}
         premiums = {k: dict(v) for k, v in ctx["premiums"].items()}
         symbols = list(ctx["symbols"])
+        oi_changes = dict(ctx.get("oi_changes", {}))
     try:
         import market_streams
         feed = market_streams.snapshot(mode)
@@ -605,7 +608,7 @@ def live_recalculate(mode: str, max_symbols: int = 60):
         try:
             rows = scan_pair(mode, actual_quote, symbol, timeframes, strategies, tick, books[symbol],
                              premiums.get(symbol, {}), capital, risk_pct, leverage, min_score,
-                             allow_rest=False, include_forming=True)
+                             oi_change=oi_changes.get(symbol), allow_rest=False, include_forming=True)
             for row in rows:
                 row["signal_stage"] = "PROVISIONAL_INTRABAR"
                 row["signal_note"] = "Provisional live score using the forming candle; confirm at candle close."
