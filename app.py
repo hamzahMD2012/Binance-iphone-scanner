@@ -203,6 +203,7 @@ import scanner_engine as intraday_engine
 V2_SCAN_SESSIONS = {}
 V2_SCAN_LOCK = threading.Lock()
 V2_ACTIVE_SESSION = None
+V2_CANCEL_EVENTS = {}
 V2_TICK_CACHE = {"at":0.0,"mode":None,"quote_asset":None,"prices":[]}
 def _v2_state(session):
     if session not in ("full-spot","full-futures","bull-spot","bull-futures"): raise HTTPException(400,"Invalid scan session")
@@ -257,7 +258,9 @@ def v2_scan_start(payload: dict):
                 state.update(running=False,done=True,error="Previous scan timed out or stopped reporting progress. Start a fresh scan.",finished_at=now_ms)
             else:
                 raise HTTPException(409,f"{session} scan is already running")
-        state.update(running=True,done=False,error=None,progress=0,total=0,mode=mode,session=session,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,started_at=now_ms,last_progress_at=now_ms,scan_token=scan_token,finished_at=None)
+        state.update(running=True,done=False,error=None,progress=0,total=0,mode=mode,session=session,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,started_at=now_ms,last_progress_at=now_ms,scan_token=scan_token,finished_at=None,stop_requested=False)
+        V2_CANCEL_EVENTS[session]=threading.Event()
+        cancel_event=V2_CANCEL_EVENTS[session]
         V2_ACTIVE_SESSION=session
     progress_last={"done":0,"at":0.0}
     def progress(done,total,rows):
@@ -270,7 +273,7 @@ def v2_scan_start(payload: dict):
                 state.update(progress=done,total=total,signals=top,last_progress_at=int(time.time()*1000))
     def worker():
         try:
-            result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress)
+            result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress,cancel_check=cancel_event.is_set)
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token:
                     state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],generated_at=result["generated_at"],last_progress_at=int(time.time()*1000))
@@ -280,10 +283,28 @@ def v2_scan_start(payload: dict):
         finally:
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token:
-                    state.update(running=False,done=True,finished_at=int(time.time()*1000))
+                    stopped=cancel_event.is_set()
+                    state.update(running=False,done=True,finished_at=int(time.time()*1000),stop_requested=stopped)
+                    if stopped: state["error"]="Stopped by user. Partial results are preserved."
                     if V2_ACTIVE_SESSION==session: V2_ACTIVE_SESSION=None
+                    V2_CANCEL_EVENTS.pop(session,None)
     threading.Thread(target=worker,name="binance-"+session,daemon=True).start()
     return {"started":True,"mode":mode,"session":session,"quote_asset":quote,"timeframes":tfs,"strategies":strategies,"message":"Scanning this market/session independently."}
+@app.post("/api/v2/scan/stop")
+def v2_scan_stop(payload: dict):
+    session=str(payload.get("session",""))
+    if session not in ("full-spot","full-futures","bull-spot","bull-futures"):
+        raise HTTPException(400,"Invalid scan session")
+    with V2_SCAN_LOCK:
+        state=V2_SCAN_SESSIONS.get(session)
+        event=V2_CANCEL_EVENTS.get(session)
+        if not state or not state.get("running") or event is None:
+            return {"stopped":False,"message":"No active scan for this session."}
+        event.set()
+        state["stop_requested"]=True
+        state["error"]="Stop requested. Finishing in-flight requests and preserving partial results…"
+        return {"stopped":True,"session":session,"message":"Stop requested. The scanner will stop scheduling pairs after current requests return."}
+
 @app.get("/api/v2/scan/status")
 def v2_scan_status(session: str = "full-spot"):
     state=_v2_state(session)
