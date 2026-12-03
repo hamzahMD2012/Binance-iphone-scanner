@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading, time
 from typing import Any
 import requests
+import scanner_engine
 
 SPOT = "https://api.binance.com"
 FUTURES = "https://fapi.binance.com"
@@ -14,9 +15,9 @@ CACHE_SECONDS = 300
 ALLOWED_QUOTES = {"USDT", "USDC", "USD"}
 
 def _json(url: str):
-    r = SESSION.get(url, timeout=15)
-    r.raise_for_status()
-    return r.json()
+    # Symbol discovery must use the same process-wide circuit breaker and
+    # weighted scheduler as every other Binance REST caller.
+    return scanner_engine.get_json(url, timeout=15, cache_ttl=CACHE_SECONDS)
 
 def discover_symbols(mode: str = "Futures", quote_asset: str = "USDT"):
     mode, quote_asset = mode.strip().title(), quote_asset.strip().upper()
