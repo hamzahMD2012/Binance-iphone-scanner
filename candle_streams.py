@@ -1,129 +1,135 @@
-"""Read-only Binance kline WebSocket cache with sharded subscriptions.
-
-Historical REST klines seed each symbol/timeframe cache on first use. WebSocket
-updates then keep the current candle fresh; scanner scoring continues to use
-completed candles only. Each connection subscribes to <=900 streams.
+"""Conservative read-only Binance kline streams.
+One connection and at most 900 streams per market process. Streams prioritize
+highest 24h quote-volume symbols; the full scanner retains REST fallback coverage.
 """
 from __future__ import annotations
 import json, threading, time, random
 from typing import Any
-
 try:
     import websocket
 except Exception:
     websocket = None
 
-COLS = ["time","open","high","low","close","volume","close_time","quote_volume","trades","taker_base","taker_quote","ignore"]
-MAX_STREAMS = 900
-MAX_ROWS = 120
-LOCK = threading.RLock()
-CACHE: dict[tuple[str,str,str], list[list[Any]]] = {}
-STATUS: dict[str,dict[str,Any]] = {
-    "Spot":{"connected":False,"connections":0,"connected_shards":0,"streams":0,"updated_at":None,"error":None},
-    "Futures":{"connected":False,"connections":0,"streams":0,"updated_at":None,"error":None},
+MAX_STREAMS=900
+MAX_ROWS=120
+FRESH_MS=30_000
+ROTATE_SECONDS=23*60*60
+ALLOWED_TFS={"1m","3m","5m","15m","30m","1h","2h","4h"}
+LOCK=threading.RLock()
+CACHE: dict[tuple[str,str,str],list[list[Any]]]={}
+LAST_WS: dict[tuple[str,str,str],int]={}
+STATUS={
+ "Spot":{"connected":False,"connections":0,"connected_shards":0,"streams":0,"coverage_symbols":0,"updated_at":None,"error":None},
+ "Futures":{"connected":False,"connections":0,"connected_shards":0,"streams":0,"coverage_symbols":0,"updated_at":None,"error":None},
 }
-THREADS: list[threading.Thread] = []
-STARTED: set[str] = set()
-ROTATE_SECONDS = 23*60*60
+CONFIG={}
+THREADS={}
+SOCKETS={}
 
-def seed(mode: str, symbol: str, tf: str, rows: list[list[Any]]) -> None:
-    key=(mode,symbol,tf)
-    with LOCK:
-        old=CACHE.get(key,[])
-        by_time={int(x[0]):x for x in old}
-        for row in rows:
-            if row and len(row)>=12:
-                by_time[int(row[0])]=list(row[:12])
-        CACHE[key]=[by_time[k] for k in sorted(by_time)][-MAX_ROWS:]
+def seed(mode: str,symbol: str,tf: str,rows: list[list[Any]]) -> None:
+ key=(mode,symbol,tf)
+ with LOCK:
+  by_time={int(x[0]):x for x in CACHE.get(key,[])}
+  for row in rows:
+   if row and len(row)>=12: by_time[int(row[0])]=list(row[:12])
+  CACHE[key]=[by_time[k] for k in sorted(by_time)][-MAX_ROWS:]
 
-def get_rows(mode: str, symbol: str, tf: str):
-    with LOCK:
-        rows=CACHE.get((mode,symbol,tf))
-        return [list(x) for x in rows] if rows else None
+def get_rows(mode: str,symbol: str,tf: str):
+ with LOCK:
+  rows=CACHE.get((mode,symbol,tf))
+  return [list(x) for x in rows] if rows else None
 
-def _update(mode: str, payload: dict):
-    k=payload.get("k") or {}
-    symbol=(payload.get("s") or k.get("s") or "").upper()
-    tf=k.get("i")
-    if not symbol or not tf or "t" not in k: return
-    row=[k.get("t"),k.get("o"),k.get("h"),k.get("l"),k.get("c"),k.get("v"),
-         k.get("T"),k.get("q"),k.get("n"),k.get("V"),k.get("Q"),"0"]
-    seed(mode,symbol,tf,[row])
-    with LOCK:
-        STATUS[mode]["updated_at"]=int(time.time()*1000)
+def is_fresh(mode: str,symbol: str,tf: str,max_age_ms: int=FRESH_MS) -> bool:
+ with LOCK:
+  stamp=LAST_WS.get((mode,symbol,tf))
+  return bool(stamp and int(time.time()*1000)-stamp<=max_age_ms)
 
-def _shard_worker(mode: str, streams: list[str], shard_no: int):
-    base=("wss://data-stream.binance.vision/stream" if mode=="Spot"
-          else "wss://fstream.binance.com/market/stream")
-    backoff=5
-    while True:
-        timer=None
-        is_open=False
-        def on_open(ws):
-            nonlocal backoff,timer,is_open
-            backoff=5
-            with LOCK:
-                if not is_open:
-                    STATUS[mode]["connected_shards"] += 1
-                    is_open=True
-                STATUS[mode]["connected"]=STATUS[mode]["connected_shards"] > 0
-                STATUS[mode]["error"]=None
-            # One control message per shard; comfortably below Binance's
-            # incoming-message limit. Keep each connection below 1024 streams.
-            ws.send(json.dumps({"method":"SUBSCRIBE","params":streams,"id":shard_no+1}))
-            timer=threading.Timer(ROTATE_SECONDS,ws.close)
-            timer.daemon=True
-            timer.start()
-        def on_message(_ws,message):
-            try:
-                obj=json.loads(message)
-                data=obj.get("data",obj) if isinstance(obj,dict) else {}
-                if isinstance(data,dict) and data.get("e")=="kline":
-                    _update(mode,data)
-            except Exception:
-                pass
-        def on_error(_ws,error):
-            with LOCK:
-                STATUS[mode]["error"]=str(error)[:220]
-        def on_close(_ws,_code,_msg):
-            nonlocal is_open
-            if timer: timer.cancel()
-            with LOCK:
-                if is_open:
-                    STATUS[mode]["connected_shards"]=max(0,STATUS[mode]["connected_shards"]-1)
-                    is_open=False
-                STATUS[mode]["connected"]=STATUS[mode]["connected_shards"] > 0
-        try:
-            app=websocket.WebSocketApp(base,on_open=on_open,on_message=on_message,
-                                       on_error=on_error,on_close=on_close)
-            app.run_forever(ping_interval=15,ping_timeout=10,reconnect=0)
-        except Exception as exc:
-            with LOCK: STATUS[mode]["error"]=str(exc)[:220]
-        with LOCK: STATUS[mode]["connected"]=STATUS[mode]["connected_shards"] > 0
-        time.sleep(min(backoff,300)*random.uniform(.8,1.2))
-        backoff=min(backoff*2,300)
+def _update(mode: str,payload: dict):
+ k=payload.get("k") or {}
+ symbol=(payload.get("s") or k.get("s") or "").upper()
+ tf=k.get("i")
+ if not symbol or tf not in ALLOWED_TFS or "t" not in k: return
+ row=[k.get("t"),k.get("o"),k.get("h"),k.get("l"),k.get("c"),k.get("v"),k.get("T"),k.get("q"),k.get("n"),k.get("V"),k.get("Q"),"0"]
+ seed(mode,symbol,tf,[row])
+ now=int(time.time()*1000)
+ with LOCK:
+  LAST_WS[(mode,symbol,tf)]=now
+  STATUS[mode]["updated_at"]=now
 
-def subscribe_universe(mode: str, symbols: list[str], timeframes: list[str]):
-    """Start bounded combined-stream shards for the requested market universe."""
-    if websocket is None:
-        with LOCK: STATUS[mode]["error"]="websocket-client dependency unavailable"
-        return
-    # 1s is a ticker refresh preference, not a Binance kline interval.
-    tfs=[x for x in dict.fromkeys(timeframes) if x in {"1m","3m","5m","15m","30m","1h","2h","4h"}]
-    streams=[f"{sym.lower()}@kline_{tf}" for sym in sorted(set(symbols)) for tf in tfs]
-    if not streams:
-        return
-    chunks=[streams[i:i+MAX_STREAMS] for i in range(0,len(streams),MAX_STREAMS)]
-    with LOCK:
-        if mode in STARTED: return
-        STARTED.add(mode)
-        STATUS[mode].update(connections=len(chunks),streams=len(streams),error=None)
-    for n,chunk in enumerate(chunks):
-        th=threading.Thread(target=_shard_worker,args=(mode,chunk,n),
-                            name=f"binance-{mode.lower()}-kline-{n+1}",daemon=True)
-        th.start()
-        THREADS.append(th)
+def _worker(mode: str):
+ base="wss://data-stream.binance.vision/stream" if mode=="Spot" else "wss://fstream.binance.com/market/stream"
+ backoff=10
+ while True:
+  with LOCK:
+   cfg=CONFIG.get(mode); streams=list(cfg["streams"]) if cfg else []; version=cfg["version"] if cfg else 0
+  if not streams or websocket is None:
+   time.sleep(2); continue
+  app=None; timer=None; opened=False
+  def on_open(ws):
+   nonlocal backoff,opened,timer
+   backoff=10
+   with LOCK:
+    opened=True; STATUS[mode]["connected_shards"]=1; STATUS[mode]["connected"]=True; STATUS[mode]["error"]=None
+   # One subscription control message per connection, below Binance inbound limits.
+   ws.send(json.dumps({"method":"SUBSCRIBE","params":streams,"id":1}))
+   timer=threading.Timer(ROTATE_SECONDS,ws.close); timer.daemon=True; timer.start()
+  def on_message(_ws,message):
+   try:
+    obj=json.loads(message); data=obj.get("data",obj) if isinstance(obj,dict) else {}
+    if isinstance(data,dict) and data.get("e")=="kline": _update(mode,data)
+   except Exception: pass
+  def on_error(_ws,error):
+   with LOCK: STATUS[mode]["error"]=str(error)[:220]
+  def on_close(_ws,_code,_msg):
+   nonlocal opened
+   if timer: timer.cancel()
+   with LOCK:
+    if opened: STATUS[mode]["connected_shards"]=0; opened=False
+    STATUS[mode]["connected"]=False
+  try:
+   app=websocket.WebSocketApp(base,on_open=on_open,on_message=on_message,on_error=on_error,on_close=on_close)
+   with LOCK: SOCKETS[mode]=app
+   app.run_forever(reconnect=0)
+  except Exception as exc:
+   with LOCK: STATUS[mode]["error"]=str(exc)[:220]
+  with LOCK:
+   if SOCKETS.get(mode) is app: SOCKETS.pop(mode,None)
+   STATUS[mode]["connected"]=False
+   current=CONFIG.get(mode); changed=bool(current and current.get("version")!=version)
+  if changed: backoff=1; continue
+  time.sleep(min(backoff,300)*random.uniform(.8,1.2))
+  backoff=min(backoff*2,300)
+
+def subscribe_universe(mode: str,symbols: list[str],timeframes: list[str],priorities: dict|None=None):
+ """One connection per market; selected timeframes; top-volume symbols; <=900 streams."""
+ if mode not in ("Spot","Futures"): return
+ if websocket is None:
+  with LOCK: STATUS[mode]["error"]="websocket-client dependency unavailable"
+  return
+ tfs=[x for x in dict.fromkeys(timeframes) if x in ALLOWED_TFS]
+ if not tfs: return
+ ranked=sorted(set(symbols),key=lambda x:float((priorities or {}).get(x,0) or 0),reverse=True)
+ selected=ranked[:max(1,MAX_STREAMS//len(tfs))]
+ streams=[f"{sym.lower()}@kline_{tf}" for sym in selected for tf in tfs]
+ if not streams: return
+ with LOCK:
+  old=CONFIG.get(mode); signature=tuple(streams)
+  if old and old["signature"]==signature: return
+  version=old["version"]+1 if old else 1
+  CONFIG[mode]={"streams":streams,"version":version,"signature":signature}
+  STATUS[mode].update(connections=1,streams=len(streams),coverage_symbols=len(selected),error=None)
+  th=THREADS.get(mode)
+  if th is None or not th.is_alive():
+   th=threading.Thread(target=_worker,args=(mode,),name=f"binance-{mode.lower()}-klines",daemon=True)
+   THREADS[mode]=th; th.start()
+  else:
+   sock=SOCKETS.get(mode)
+   if sock is not None:
+    try: sock.close()
+    except Exception: pass
 
 def health(mode: str):
-    with LOCK:
-        return dict(STATUS[mode])
+ with LOCK:
+  result=dict(STATUS[mode])
+  result["coverage_policy"]="Top 24h quote-volume symbols; 900 streams maximum per market process"
+  return result
