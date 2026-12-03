@@ -5,16 +5,12 @@ conservative stop-first intrabar handling, partial exits, fees and slippage.
 """
 import argparse, json, os, time
 from datetime import datetime, timezone, timedelta
-import requests
 import numpy as np
 import pandas as pd
+import scanner_engine as intraday_engine
 
 SPOT='https://api.binance.com'; FUT='https://fapi.binance.com'
 COLS=['open_time','open','high','low','close','volume','close_time','quote_volume','trades','taker_buy_base','taker_buy_quote','ignore']
-
-def get_session():
-    s=requests.Session(); s.headers['User-Agent']='Binance-Scanner-180D-Backtest/1.0'; return s
-S=get_session()
 
 def fetch_1m(mode,symbol,days,cache_dir):
     os.makedirs(cache_dir,exist_ok=True); path=os.path.join(cache_dir,f'{mode}_{symbol}_{days}d_1m.csv')
@@ -26,14 +22,12 @@ def fetch_1m(mode,symbol,days,cache_dir):
     end=int(datetime.now(timezone.utc).timestamp()*1000); start=end-days*86400000
     limit=1500 if mode=='Futures' else 1000; rows=[]; cursor=start
     while cursor<end:
-        for attempt in range(5):
-            try:
-                r=S.get(base+endpoint,params={'symbol':symbol,'interval':'1m','startTime':cursor,'endTime':end,'limit':limit},timeout=25)
-                if r.status_code==429: time.sleep(2+attempt*2); continue
-                r.raise_for_status(); batch=r.json(); break
-            except Exception:
-                if attempt==4: raise
-                time.sleep(1+attempt)
+        # Backtest downloads share the exact same IP-wide scheduler and
+        # circuit breaker as the live scanners. A 403/418/429 aborts immediately;
+        # never retry around a Binance restriction.
+        batch=intraday_engine.get_json(base+endpoint,
+            {'symbol':symbol,'interval':'1m','startTime':cursor,'endTime':end,'limit':limit},
+            timeout=25,cache_ttl=0)
         if not batch: break
         rows.extend(batch); nxt=int(batch[-1][0])+60000
         if nxt<=cursor: break
