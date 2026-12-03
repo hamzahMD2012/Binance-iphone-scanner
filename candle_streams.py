@@ -12,6 +12,14 @@ except Exception:
 
 MAX_STREAMS=900
 MAX_ROWS=120
+# Reserve candle-stream priority for the deepest, most systemically important
+# USDT markets when they are present in the active Binance universe.
+CORE_LIQUID_SYMBOLS = (
+ "BTCUSDT","ETHUSDT","BNBUSDT","SOLUSDT","XRPUSDT","DOGEUSDT",
+ "ADAUSDT","TRXUSDT","LINKUSDT","AVAXUSDT","LTCUSDT","BCHUSDT",
+ "DOTUSDT","TONUSDT","SUIUSDT","XLMUSDT","HBARUSDT","NEARUSDT",
+ "UNIUSDT","AAVEUSDT","ETCUSDT","FILUSDT","ATOMUSDT","ICPUSDT",
+)
 FRESH_MS=30_000
 ROTATE_SECONDS=23*60*60
 ALLOWED_TFS={"1m","3m","5m","15m","30m","1h","2h","4h"}
@@ -108,7 +116,10 @@ def subscribe_universe(mode: str,symbols: list[str],timeframes: list[str],priori
   return
  tfs=[x for x in dict.fromkeys(timeframes) if x in ALLOWED_TFS]
  if not tfs: return
- ranked=sorted(set(symbols),key=lambda x:float((priorities or {}).get(x,0) or 0),reverse=True)
+ available=set(symbols)
+ core=[s for s in CORE_LIQUID_SYMBOLS if s in available]
+ remaining=available.difference(core)
+ ranked=core+sorted(remaining,key=lambda x:float((priorities or {}).get(x,0) or 0),reverse=True)
  selected=ranked[:max(1,MAX_STREAMS//len(tfs))]
  streams=[f"{sym.lower()}@kline_{tf}" for sym in selected for tf in tfs]
  if not streams: return
