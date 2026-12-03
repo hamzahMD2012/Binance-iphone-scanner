@@ -128,6 +128,33 @@ def subscribe_universe(mode: str,symbols: list[str],timeframes: list[str],priori
     try: sock.close()
     except Exception: pass
 
+
+def symbols_from_live_feed(feed: dict, max_age_ms: int = 60_000):
+ """Rank recently updated symbols from the public ticker WS cache; no REST calls."""
+ now=int(time.time()*1000)
+ priorities={}
+ for item in feed.get("prices",[]):
+  symbol=str(item.get("symbol") or "").upper()
+  received=int(item.get("received_at") or 0)
+  if not symbol or now-received>max_age_ms:
+   continue
+  try: volume=float(item.get("quote_volume_24h") or 0)
+  except (TypeError,ValueError): volume=0.0
+  priorities[symbol]=volume
+ return sorted(priorities,key=lambda s:(priorities[s],s),reverse=True),priorities
+
+def subscribe_from_live_feed(mode: str, feed: dict, timeframes: list[str]):
+ """Start bounded kline coverage using only symbols already seen on ticker WS."""
+ if not feed.get("connected") or not feed.get("updated_at"):
+  return {"started":False,"reason":"ticker_feed_not_connected"}
+ if int(time.time()*1000)-int(feed["updated_at"])>15_000:
+  return {"started":False,"reason":"ticker_feed_stale"}
+ symbols,priorities=symbols_from_live_feed(feed)
+ if not symbols:
+  return {"started":False,"reason":"no_recent_ticker_symbols"}
+ subscribe_universe(mode,symbols,timeframes,priorities)
+ return {"started":True,"symbols_seen":len(symbols),"coverage_symbols":min(len(symbols),max(1,MAX_STREAMS//len([x for x in timeframes if x in ALLOWED_TFS]))),"streams":min(len(symbols),max(1,MAX_STREAMS//len([x for x in timeframes if x in ALLOWED_TFS])))*len([x for x in timeframes if x in ALLOWED_TFS]),"source":"public_websocket","rest_requests":0}
+
 def health(mode: str):
  with LOCK:
   result=dict(STATUS[mode])
