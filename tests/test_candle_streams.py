@@ -1,4 +1,5 @@
 import unittest
+import time
 import candle_streams
 
 class CandleStreamSafetyTests(unittest.TestCase):
@@ -22,6 +23,18 @@ class CandleStreamSafetyTests(unittest.TestCase):
         rows = candle_streams.get_rows("Futures", "BTCUSDT", "1m")
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][0], 1700000000000)
+
+
+    def test_live_feed_symbol_ranking_uses_cached_quote_volume_without_rest(self):
+        now=int(time.time()*1000)
+        feed={"prices":[
+            {"symbol":"LOWUSDT","quote_volume_24h":"100","received_at":now},
+            {"symbol":"HIGHUSDT","quote_volume_24h":"900","received_at":now},
+            {"symbol":"STALEUSDT","quote_volume_24h":"9999","received_at":now-120000},
+        ]}
+        symbols,priorities=candle_streams.symbols_from_live_feed(feed)
+        self.assertEqual(symbols,["HIGHUSDT","LOWUSDT"])
+        self.assertEqual(priorities["HIGHUSDT"],900)
 
     def test_unrecognized_interval_is_ignored(self):
         payload = {"s":"BTCUSDT","k":{"i":"1s","t":1700000000000}}
