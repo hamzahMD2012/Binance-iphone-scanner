@@ -264,10 +264,33 @@ def v2_scan_start(payload: dict):
 def v2_scan_status(session: str = "full-spot"):
     state=_v2_state(session)
     with V2_SCAN_LOCK: return dict(state)
+CANDLE_BOOTSTRAP={"Spot":{"status":"waiting","detail":None},"Futures":{"status":"waiting","detail":None}}
+
 @app.on_event("startup")
 def start_public_market_streams():
     import market_streams
     market_streams.start()
+
+    # Start kline streams independently of REST symbol discovery. This lets
+    # candles recover during a Binance REST IP ban using the live ticker cache.
+    def bootstrap_candles():
+        import candle_streams
+        timeframes=["1m","5m","15m","1h","4h"]
+        for mode in ("Spot","Futures"):
+            for attempt in range(24):
+                try:
+                    feed=market_streams.snapshot(mode)
+                    result=candle_streams.subscribe_from_live_feed(mode,feed,timeframes)
+                    if result.get("started"):
+                        CANDLE_BOOTSTRAP[mode]={"status":"subscribed","detail":result}
+                        break
+                    CANDLE_BOOTSTRAP[mode]={"status":"waiting","detail":result}
+                except Exception as exc:
+                    CANDLE_BOOTSTRAP[mode]={"status":"error","detail":str(exc)[:180]}
+                time.sleep(5)
+            else:
+                CANDLE_BOOTSTRAP[mode]["status"]="timed_out"
+    threading.Thread(target=bootstrap_candles,name="candle-ws-bootstrap",daemon=True).start()
 
 @app.get("/api/v2/feed-health")
 def v2_feed_health():
@@ -291,7 +314,7 @@ def v2_feed_health():
     except Exception as exc:
         for mode in ("Spot","Futures"):
             result[mode]["klines"]={"error":str(exc)[:180]}
-    return {"source":"public_websocket","read_only":True,"feeds":result}
+    return {"source":"public_websocket","read_only":True,"candle_bootstrap":CANDLE_BOOTSTRAP,"feeds":result}
 
 @app.get("/api/v2/tick")
 def v2_live_tick(mode: str = "Spot", quote_asset: str = "USDT"):
