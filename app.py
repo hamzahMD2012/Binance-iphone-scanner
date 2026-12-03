@@ -277,6 +277,7 @@ def v2_scan_start(payload: dict):
             if state.get("scan_token")==scan_token and state.get("running"):
                 state.update(progress=done,total=total,signals=top,last_progress_at=int(time.time()*1000))
     def worker():
+        global V2_ACTIVE_SESSION
         try:
             result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress,cancel_check=cancel_event.is_set)
             with V2_SCAN_LOCK:
