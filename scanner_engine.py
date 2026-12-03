@@ -500,7 +500,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
     return out
 
 def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str], capital: float,
-             risk_pct: float, leverage: int, min_score: int, progress=None):
+             risk_pct: float, leverage: int, min_score: int, progress=None, cancel_check=None):
     pairs=universe(mode,quote)
     ticks,books,premiums=snapshot(mode)
     # Prefer the live all-market WebSocket last price when the feed and symbol
@@ -530,6 +530,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         pass
     results=[]
     def work(sym):
+        if cancel_check and cancel_check(): return []
         actual_quote=next((q for q in ("USDT","USDC","USD") if sym.endswith(q)),quote)
         oi_change=None; oi_value=None
         if mode=="Futures" and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal")):
@@ -554,10 +555,16 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         futures={pool.submit(work,s):s for s in candidates}
         done=0
         for future in as_completed(futures):
+            if cancel_check and cancel_check():
+                for pending in futures: pending.cancel()
+                break
             try: results.extend(future.result())
             except Exception as exc: results.append({"mode":mode,"symbol":futures[future],"error":str(exc)})
             done+=1
             if progress: progress(done,len(candidates),results)
+            if cancel_check and cancel_check():
+                for pending in futures: pending.cancel()
+                break
     results.sort(key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)
     return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"processed":len(candidates),
             "signals":results,"generated_at":int(time.time()*1000)}
