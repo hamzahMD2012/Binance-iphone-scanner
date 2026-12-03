@@ -153,6 +153,9 @@ SCAN_ALL_LOCK = threading.Lock()
 
 @app.get('/api/symbols')
 def api_symbols(mode: str = 'Futures', quote_asset: str = 'USDT'):
+    if intraday_engine.rest_health()["blocked"]:
+        h=intraday_engine.rest_health()
+        raise HTTPException(503, f"Binance REST temporarily paused (HTTP {h['status']}); retry in {h['retry_in_seconds']}s.")
     if discover_symbols is None: raise HTTPException(503, 'Dynamic symbol discovery unavailable')
     try:
         items = discover_symbols(mode, quote_asset)
@@ -232,6 +235,11 @@ def v2_scan_start(payload: dict):
     if not strategies or any(x not in intraday_engine.STRATEGIES for x in strategies): raise HTTPException(400,"Choose at least one valid scoring setup")
     min_score=max(0,min(100,int(payload.get("min_score",65)))); capital=max(1.0,float(payload.get("capital",1000)))
     risk_pct=max(.05,min(2.0,float(payload.get("risk_pct",.5)))); leverage=max(1,min(50,int(payload.get("leverage",3))))
+    # Fail fast while Binance has an active REST restriction. This applies
+    # equally to the main scanner and GPT Bullseye, before either starts work.
+    rest_state=intraday_engine.rest_health()
+    if rest_state["blocked"]:
+        raise HTTPException(503, f"Binance REST temporarily paused (HTTP {rest_state['status']}); retry in {rest_state['retry_in_seconds']}s. WebSocket/live cached data remain available.")
     global V2_ACTIVE_SESSION
     state=_v2_state(session)
     now_ms=int(time.time()*1000)
@@ -336,6 +344,11 @@ def start_public_market_streams():
             else:
                 CANDLE_BOOTSTRAP[mode]["status"]="timed_out"
     threading.Thread(target=bootstrap_candles,name="candle-ws-bootstrap",daemon=True).start()
+
+@app.get("/api/v2/rest-health")
+def v2_rest_health():
+    # Local diagnostics only; never makes a Binance request.
+    return intraday_engine.rest_health()
 
 @app.get("/api/v2/feed-health")
 def v2_feed_health():
