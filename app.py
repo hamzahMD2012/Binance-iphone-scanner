@@ -310,6 +310,17 @@ def v2_live_tick(mode: str = "Spot", quote_asset: str = "USDT"):
             "connected":bool(feed.get("connected")),"updated_at":feed.get("updated_at"),
             "age_ms":age_ms,"stale":age_ms is None or age_ms>15000,"error":feed.get("error")}
 
+@app.get("/api/v2/live-signals")
+def v2_live_signals(mode: str = "Spot"):
+    if mode not in ("Spot", "Futures"):
+        raise HTTPException(400, "mode must be Spot or Futures")
+    # Local scoring only: this endpoint never calls Binance REST.
+    try:
+        return intraday_engine.live_recalculate(mode, max_symbols=60)
+    except Exception as exc:
+        return {"signals": [], "status": "live_recalculation_error", "error": str(exc)[:180],
+                "provisional": True, "rest_requests": 0}
+
 @app.post('/api/scan')
 def api_scan(req:ScanRequest):
     if req.mode not in ('Spot','Futures'): raise HTTPException(400,'mode must be Spot or Futures')
