@@ -497,6 +497,20 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
              risk_pct: float, leverage: int, min_score: int, progress=None):
     pairs=universe(mode,quote)
     ticks,books,premiums=snapshot(mode)
+    # Prefer the live all-market WebSocket last price when the feed and symbol
+    # update are fresh; REST 24h statistics and book snapshots remain available.
+    try:
+        import market_streams
+        live=market_streams.snapshot(mode)
+        now_ms=int(time.time()*1000)
+        if live.get("connected") and live.get("updated_at") and now_ms-live["updated_at"]<=15000:
+            for item in live.get("prices",[]):
+                sym=item.get("symbol")
+                received=item.get("received_at")
+                if sym in ticks and received and now_ms-received<=15000 and item.get("price"):
+                    ticks[sym]["lastPrice"]=item["price"]
+    except Exception:
+        pass
     candidates=[s for s in pairs if s in ticks and s in books]
     # Rank candle subscriptions by 24h quote volume. Full scan coverage remains;
     # symbols outside the bounded WS subset use shared, rate-limited REST fallback.
