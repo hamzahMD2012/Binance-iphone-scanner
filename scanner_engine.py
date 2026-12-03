@@ -24,6 +24,9 @@ TARGET_WEIGHT_PER_MINUTE = 600
 HTTP_CACHE: dict[tuple[str,str], tuple[float,Any]] = {}
 HTTP_CACHE_LOCK = threading.Lock()
 HTTP_CACHE_MAX = 6000
+LIVE_CONTEXT = {}
+LIVE_CONTEXT_LOCK = threading.Lock()
+LIVE_LAST_CALC = {}
 
 def _request_weight(url: str, params: dict | None = None) -> int:
     """Conservative IP-weight estimates for the public endpoints used here."""
@@ -145,25 +148,28 @@ def snapshot(mode: str):
             pass
     return ticks, books, premiums
 
-def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False):
+def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_rest: bool = True, include_forming: bool = False):
     # Use WS candles only while this symbol/timeframe is demonstrably fresh.
     # Otherwise use the shared, rate-limited REST cache/fallback; never score stale WS data.
     import candle_streams
     raw = candle_streams.get_rows(mode, symbol, tf)
     fresh = candle_streams.is_fresh(mode, symbol, tf)
-    if not raw or len(raw) < 55 or not fresh:
+    if allow_rest and (not raw or len(raw) < 55 or not fresh):
         base, path = (FUT, "/fapi/v1/klines") if mode == "Futures" else (SPOT, "/api/v3/klines")
         fallback = get_json(base + path, {"symbol": symbol, "interval": tf, "limit": 100}, cache_ttl=60 if tf=="1m" else 120)
         if fallback:
             candle_streams.seed(mode, symbol, tf, fallback)
             raw = candle_streams.get_rows(mode, symbol, tf) or fallback
-    if not raw or len(raw) < 55: return None
+    if not raw or len(raw) < 55 or (not allow_rest and not fresh): return None
     cols = ["time","open","high","low","close","volume","close_time","quote_volume","trades","taker_base","taker_quote","ignore"]
     f = pd.DataFrame(raw, columns=cols)
     for c in ("open","high","low","close","volume","quote_volume","taker_base"):
         f[c] = pd.to_numeric(f[c], errors="coerce")
-    # Exclude the currently forming candle; all scores use completed candles.
-    f = f.iloc[:-1].reset_index(drop=True)
+    # Normal scans use completed candles; live refresh may include the forming candle provisionally.
+    if not include_forming:
+        f = f.iloc[:-1].reset_index(drop=True)
+    else:
+        f = f.reset_index(drop=True)
     if len(f) < 50: return None
     c = f.close
     for n in (9,20,50): f[f"ema{n}"] = c.ewm(span=n, adjust=False).mean()
@@ -405,13 +411,13 @@ def score_side(f: pd.DataFrame, side: str):
     }
 
 def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strategies: list[str],
-              tick: dict, book: dict, premium: dict, capital: float, risk_pct: float, leverage: int, min_score: int, oi_change: float | None = None):
+              tick: dict, book: dict, premium: dict, capital: float, risk_pct: float, leverage: int, min_score: int, oi_change: float | None = None, allow_rest: bool = True, include_forming: bool = False):
     # Always calculate the requested frame and the 1h/4h change fields.
     needed=list(dict.fromkeys(timeframes+["1h","4h"]))
     frames={}
     for tf in needed:
         if tf == "1s": continue
-        frames[tf]=candles(mode,symbol,tf,"anchored_vwap" in strategies)
+        frames[tf]=candles(mode,symbol,tf,"anchored_vwap" in strategies,allow_rest=allow_rest,include_forming=include_forming)
     sides=["BUY","SELL"] if mode=="Spot" else ["LONG","SHORT"]
     try:
         bid=float(book.get("bidPrice",0)); ask=float(book.get("askPrice",0))
@@ -512,6 +518,8 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     except Exception:
         pass
     candidates=[s for s in pairs if s in ticks and s in books]
+    with LIVE_CONTEXT_LOCK:
+        LIVE_CONTEXT[mode] = {"quote":quote,"timeframes":list(timeframes),"strategies":list(strategies),"capital":capital,"risk_pct":risk_pct,"leverage":leverage,"min_score":min_score,"ticks":{s:dict(ticks[s]) for s in candidates},"books":{s:dict(books[s]) for s in candidates},"premiums":{s:dict(premiums.get(s,{}) or {}) for s in candidates},"symbols":list(candidates)}
     # Rank candle subscriptions by 24h quote volume. Full scan coverage remains;
     # symbols outside the bounded WS subset use shared, rate-limited REST fallback.
     try:
