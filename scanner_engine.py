@@ -1,6 +1,7 @@
 """Intraday all-market scanner. Public Binance market data only; never submits orders."""
 from __future__ import annotations
-import threading, time
+import threading, time, re
+from email.utils import parsedate_to_datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 import numpy as np
@@ -126,17 +127,32 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
                 except (TypeError,ValueError):
                     pass
     if r.status_code in (403,418,429):
-        retry_after=r.headers.get("Retry-After")
-        try:
-            wait_seconds=max(1,int(float(retry_after))) if retry_after else (900 if r.status_code==418 else 300)
-        except (TypeError,ValueError):
-            wait_seconds=900 if r.status_code==418 else 300
         detail=""
         try:
             payload=r.json()
             detail=str(payload.get("msg") or payload.get("message") or "")
         except Exception:
             detail=(r.text or "")[:300]
+
+        # Binance 418 bodies may contain "banned until <epoch-ms>".
+        # This absolute timestamp is authoritative; do not mistake it for
+        # a Retry-After duration (which would create a vastly longer lockout).
+        banned_match=re.search(r"banned\\s+until\\s+(\\d{13})", detail, re.I)
+        if banned_match:
+            banned_until_ms=int(banned_match.group(1))
+            wait_seconds=max(1, int(banned_until_ms / 1000 - time.time()))
+        else:
+            retry_after=r.headers.get("Retry-After")
+            wait_seconds=900 if r.status_code==418 else 300
+            if retry_after:
+                try:
+                    wait_seconds=max(1, int(float(retry_after)))
+                except (TypeError,ValueError):
+                    try:
+                        retry_at=parsedate_to_datetime(retry_after).timestamp()
+                        wait_seconds=max(1, int(retry_at-time.time()))
+                    except Exception:
+                        pass
         kind=("WAF BLOCK (403)" if r.status_code==403 else "IP BAN (418)" if r.status_code==418 else "RATE LIMIT (429)")
         reason=f"Binance {kind}: {detail}".strip()
         with REST_CIRCUIT_LOCK:
