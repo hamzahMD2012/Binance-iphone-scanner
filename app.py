@@ -282,7 +282,7 @@ def v2_scan_start(payload: dict):
             result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress,cancel_check=cancel_event.is_set)
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token:
-                    state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],generated_at=result["generated_at"],last_progress_at=int(time.time()*1000))
+                    state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],error=result.get("error"),generated_at=result["generated_at"],last_progress_at=int(time.time()*1000))
         except Exception as e:
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token: state["error"]=str(e)
