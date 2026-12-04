@@ -1,6 +1,6 @@
 """Intraday all-market scanner. Public Binance market data only; never submits orders."""
 from __future__ import annotations
-import threading, time, re
+import threading, time, re, os
 from email.utils import parsedate_to_datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
@@ -39,6 +39,18 @@ REST_LAST_ENDPOINT = None
 REST_LAST_STATUS = None
 REST_LAST_REQUEST_AT = None
 REST_CIRCUIT_LOCK = threading.Lock()
+
+# Preserve a known Binance ban across Render restarts/deploys. Set this only
+# from Binance's absolute "banned until" timestamp; it expires automatically.
+try:
+    _persisted_ban_ms = int(os.getenv("BINANCE_REST_BLOCKED_UNTIL_MS", "0") or 0)
+    if _persisted_ban_ms > int(time.time() * 1000):
+        REST_BLOCKED_UNTIL = _persisted_ban_ms / 1000.0
+        REST_BLOCK_STATUS = 418
+        REST_BLOCK_REASON = "Persisted Binance HTTP 418 ban; REST remains paused until the supplied expiry."
+        REST_BLOCKED_AT = int(time.time() * 1000)
+except (TypeError, ValueError):
+    pass
 
 class BinanceRestBlocked(RuntimeError):
     pass
