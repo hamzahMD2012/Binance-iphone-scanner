@@ -137,7 +137,7 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
         # Binance 418 bodies may contain "banned until <epoch-ms>".
         # This absolute timestamp is authoritative; do not mistake it for
         # a Retry-After duration (which would create a vastly longer lockout).
-        banned_match=re.search(r"banned\\s+until\\s+(\\d{13})", detail, re.I)
+        banned_match=re.search(r"banned\s+until\s+(\d{13})", detail, re.I)
         if banned_match:
             banned_until_ms=int(banned_match.group(1))
             wait_seconds=max(1, int(banned_until_ms / 1000 - time.time()))
@@ -579,6 +579,10 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
 
 def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str], capital: float,
              risk_pct: float, leverage: int, min_score: int, progress=None, cancel_check=None):
+    # Refuse immediately during a Binance restriction; do not discover symbols or schedule workers.
+    health=rest_health()
+    if health["blocked"]:
+        raise BinanceRestBlocked(f"Binance REST blocked (HTTP {health['status']}); {health['retry_in_seconds']}s remain. WebSocket feeds may continue.")
     pairs=universe(mode,quote)
     ticks,books,premiums=snapshot(mode)
     # Prefer the live all-market WebSocket last price when the feed and symbol
@@ -640,16 +644,26 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
             if cancel_check and cancel_check():
                 for pending in futures: pending.cancel()
                 break
-            try: results.extend(future.result())
-            except Exception as exc: results.append({"mode":mode,"symbol":futures[future],"error":str(exc)})
+            try:
+                results.extend(future.result())
+            except BinanceRestBlocked as exc:
+                # One restriction opens the shared breaker. Cancel queued work immediately;
+                # in-flight workers recheck the breaker before sending another REST request.
+                results.append({"mode":mode,"symbol":futures[future],"error":str(exc)})
+                for pending in futures: pending.cancel()
+                if progress: progress(done,len(candidates),results)
+                break
+            except Exception as exc:
+                results.append({"mode":mode,"symbol":futures[future],"error":str(exc)})
             done+=1
             if progress: progress(done,len(candidates),results)
             if cancel_check and cancel_check():
                 for pending in futures: pending.cancel()
                 break
     results.sort(key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)
-    return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"processed":len(candidates),
-            "signals":results,"generated_at":int(time.time()*1000)}
+    scan_error=next((x["error"] for x in results if x.get("error") and "Binance REST" in x["error"]),None)
+    return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"processed":done,
+            "signals":results,"error":scan_error,"generated_at":int(time.time()*1000)}
 
 def live_prices(mode: str):
     base,path=(FUT,"/fapi/v1/ticker/price") if mode=="Futures" else (SPOT,"/api/v3/ticker/price")
