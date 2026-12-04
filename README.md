@@ -6,7 +6,7 @@ A responsive Progressive Web App backed by FastAPI. It is designed to be opened 
 - Uses public Binance market-data endpoints only.
 - Does not ask for Binance API keys, account credentials, or trading permissions.
 - No order, transfer, account, leverage-setting, or margin-setting endpoints are implemented. The Futures workflow is designed exclusively for USDⓈ-M perpetuals with isolated-margin sizing assumptions; the scanner cannot verify or enforce the margin mode selected in the user’s Binance account.
-- Spot is long-only; USDT-M Futures analysis supports long and short.
+- Spot produces bullish BUY and bearish SELL/exit alerts; it never opens a short position. USDT-M perpetual Futures analysis supports separate LONG and SHORT opportunities.
 - Position sizes are hypothetical estimates from manually entered capital/risk inputs.
 - Scores are confluence scores, not probabilities or guarantees.
 
@@ -54,7 +54,7 @@ The bundled 180-day script is an approximate reconstruction of the v4 rules. It 
 ## Important operational notes
 - This package has been syntax-checked locally, but live Binance connectivity and a completed 180-day backtest have not been verified in this environment.
 - A 180-day 1-minute backtest over 6 market/pair datasets can require substantial time, bandwidth, and disk. Run one backtest at a time.
-- Cloud monitor defaults to BTCUSDT, ETHUSDT, SOLUSDT in Spot and Futures every 60 seconds. Manual scan watchlist is configurable.
+- The legacy cloud monitor defaults to BTCUSDT, ETHUSDT and SOLUSDT in Spot and Futures every 60 seconds. The v2 dashboard scanner is independent and scans the selected full market universe.
 - Browser alerts are not a substitute for exchange risk controls. This app does not execute or manage trades.
 
 ## True iPhone push alerts (optional cloud setup)
@@ -67,7 +67,7 @@ This build includes Web Push subscription and delivery support. To enable notifi
 Without VAPID configuration, the in-app alert inbox and foreground notifications still work, but closed-app push delivery is unavailable.
 
 
-## Dynamic all-market refresh (v1.1)
+## Legacy dynamic all-market API (v1.1; retained for compatibility)
 - Active Spot symbol discovery by USDT, USDC, or USD quote asset; active USDT-M perpetual Futures discovery by USDT.
 - Background all-market scan endpoint with live progress and conservative three-worker concurrency. Manual scans support up to 100 pairs; use Scan All Markets for the full universe.
 - Futures signals include funding rate and current open interest; signals include 1-hour and 4-hour candle changes alongside 24-hour ticker change.
