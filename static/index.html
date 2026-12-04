@@ -78,8 +78,8 @@ const $=id=>document.getElementById(id),fmt=(x,d=4)=>x==null||!Number.isFinite(N
 pollFeedHealth();feedHealthTimer=setInterval(pollFeedHealth,10000);
 function applyRestAvailability(blocked,detail){
  const scan=$('scanAllBtn'),bull=$('bullStart'),repeat=$('repeatScan');
- if(scan){scan.disabled=blocked;scan.title=blocked?'Disabled while Binance REST is blocked':'';if(blocked)scan.textContent='Full scan unavailable · Binance REST blocked';else if(!scan.textContent.includes('Starting'))scan.textContent='Scan ALL active Binance pairs';}
- if(bull){bull.disabled=blocked;bull.title=blocked?'Disabled while Binance REST is blocked':'';if(blocked)bull.textContent='Bullseye unavailable · Binance REST blocked';else if(!bull.textContent.includes('Starting'))bull.textContent='Run GPT Bullseye · scan all active pairs';}
+ if(scan){scan.title=blocked?'Disabled while Binance REST is blocked':'';scan.disabled=blocked||!!scanTimer;if(blocked)scan.textContent='Full scan unavailable · Binance REST blocked';else if(!scanTimer)scan.textContent='Scan ALL active Binance pairs';}
+ if(bull){bull.title=blocked?'Disabled while Binance REST is blocked':'';bull.disabled=blocked||!!bullTimer;if(blocked)bull.textContent='Bullseye unavailable · Binance REST blocked';else if(!bullTimer)bull.textContent='Run GPT Bullseye · scan all active pairs';}
  if(repeat){repeat.disabled=blocked;if(blocked)repeat.value='0';}
  if(blocked){clearInterval(repeatTimer);repeatTimer=null; if($('scanStatus'))$('scanStatus').textContent='Full scans are paused until Binance REST access is restored. Live WebSocket prices may continue; no scan is running.';if($('bullStatus'))$('bullStatus').textContent='Bullseye is paused until Binance REST access is restored. Live feeds may continue.';setScannerLight('blocked','REST API BLOCKED');}
  else if(document.getElementById('scannerIndicator')?.dataset.state==='blocked')syncScannerLight();
