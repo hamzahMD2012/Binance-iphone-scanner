@@ -590,12 +590,23 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
     return out
 
 def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str], capital: float,
-             risk_pct: float, leverage: int, min_score: int, progress=None, cancel_check=None):
+             risk_pct: float, leverage: int, min_score: int, progress=None, cancel_check=None,
+             selected_symbols: list[str] | None = None):
     # Refuse immediately during a Binance restriction; do not discover symbols or schedule workers.
     health=rest_health()
     if health["blocked"]:
         raise BinanceRestBlocked(f"Binance REST blocked (HTTP {health['status']}); {health['retry_in_seconds']}s remain. WebSocket feeds may continue.")
     pairs=universe(mode,quote)
+    universe_count=len(pairs)
+    if selected_symbols is not None:
+        requested=list(dict.fromkeys(str(s).strip().upper() for s in selected_symbols if str(s).strip()))
+        invalid=sorted(set(requested).difference(pairs))
+        if invalid:
+            raise ValueError("Selected symbols are not active in the requested Binance market: "+", ".join(invalid[:10]))
+        if not requested:
+            raise ValueError("Select at least one active Binance pair, or choose all pairs.")
+        selected=set(requested)
+        pairs=[symbol for symbol in pairs if symbol in selected]
     ticks,books,premiums=snapshot(mode)
     # Prefer the live all-market WebSocket last price when the feed and symbol
     # update are fresh; REST 24h statistics and book snapshots remain available.
@@ -674,8 +685,9 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 break
     results.sort(key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)
     scan_error=next((x["error"] for x in results if x.get("error") and "Binance REST" in x["error"]),None)
-    return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"processed":done,
-            "signals":results,"error":scan_error,"generated_at":int(time.time()*1000)}
+    return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"universe_pairs":universe_count,
+            "selected_pairs":len(pairs),"processed":done,"signals":results,"error":scan_error,
+            "generated_at":int(time.time()*1000)}
 
 def live_prices(mode: str):
     base,path=(FUT,"/fapi/v1/ticker/price") if mode=="Futures" else (SPOT,"/api/v3/ticker/price")
