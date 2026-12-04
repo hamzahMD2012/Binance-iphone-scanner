@@ -230,6 +230,20 @@ def v2_scan_start(payload: dict):
     if mode=="Futures" and quote=="USD": raise HTTPException(400,"Choose USDT or USDC for USD-M perpetual Futures.")
     if not tfs or any(x not in intraday_engine.TIMEFRAMES for x in tfs): raise HTTPException(400,"Choose supported candle timeframes.")
     if not strategies or any(x not in intraday_engine.STRATEGIES for x in strategies): raise HTTPException(400,"Choose at least one valid scoring setup")
+    selected_symbols=payload.get("symbols")
+    if selected_symbols is not None:
+        if not isinstance(selected_symbols,list) or len(selected_symbols)>5000:
+            raise HTTPException(400,"symbols must be a list of up to 5,000 active Binance pairs")
+        selected_symbols=list(dict.fromkeys(str(s).strip().upper() for s in selected_symbols if str(s).strip()))
+        if not selected_symbols:
+            raise HTTPException(400,"Select at least one pair, or choose all active pairs")
+        try:
+            active_symbols=set(intraday_engine.universe(mode,quote))
+        except Exception as e:
+            raise HTTPException(502,f"Could not validate selected Binance pairs: {e}")
+        invalid=sorted(set(selected_symbols).difference(active_symbols))
+        if invalid:
+            raise HTTPException(400,"Inactive or unsupported pair(s): "+", ".join(invalid[:10]))
     min_score=max(0,min(100,int(payload.get("min_score",65)))); capital=max(1.0,float(payload.get("capital",1000)))
     risk_pct=max(.05,min(2.0,float(payload.get("risk_pct",.5)))); leverage=max(1,min(50,int(payload.get("leverage",3))))
     # Fail fast while Binance has an active REST restriction. This applies
@@ -263,7 +277,7 @@ def v2_scan_start(payload: dict):
                 state.update(running=False,done=True,error="Previous scan timed out or stopped reporting progress. Start a fresh scan.",finished_at=now_ms)
             else:
                 raise HTTPException(409,f"{session} scan is already running")
-        state.update(running=True,done=False,error=None,progress=0,total=0,mode=mode,session=session,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,started_at=now_ms,last_progress_at=now_ms,scan_token=scan_token,finished_at=None,stop_requested=False)
+        state.update(running=True,done=False,error=None,progress=0,total=0,mode=mode,session=session,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,selected_symbols=selected_symbols,started_at=now_ms,last_progress_at=now_ms,scan_token=scan_token,finished_at=None,stop_requested=False)
         V2_CANCEL_EVENTS[session]=threading.Event()
         cancel_event=V2_CANCEL_EVENTS[session]
         V2_ACTIVE_SESSION=session
@@ -279,7 +293,7 @@ def v2_scan_start(payload: dict):
     def worker():
         global V2_ACTIVE_SESSION
         try:
-            result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress,cancel_check=cancel_event.is_set)
+            result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress,cancel_check=cancel_event.is_set,selected_symbols=selected_symbols)
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token:
                     state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],error=result.get("error"),generated_at=result["generated_at"],last_progress_at=int(time.time()*1000))
@@ -295,7 +309,9 @@ def v2_scan_start(payload: dict):
                     if V2_ACTIVE_SESSION==session: V2_ACTIVE_SESSION=None
                     V2_CANCEL_EVENTS.pop(session,None)
     threading.Thread(target=worker,name="binance-"+session,daemon=True).start()
-    return {"started":True,"mode":mode,"session":session,"quote_asset":quote,"timeframes":tfs,"strategies":strategies,"message":"Scanning this market/session independently."}
+    return {"started":True,"mode":mode,"session":session,"quote_asset":quote,"timeframes":tfs,"strategies":strategies,
+            "selected_pairs":len(selected_symbols) if selected_symbols is not None else None,
+            "message":"Scanning the selected active pairs." if selected_symbols is not None else "Scanning all active pairs in this market."}
 @app.post("/api/v2/scan/stop")
 def v2_scan_stop(payload: dict):
     session=str(payload.get("session",""))
