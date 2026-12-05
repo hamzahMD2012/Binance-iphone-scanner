@@ -4,6 +4,7 @@ import threading, time, re, os, json
 from pathlib import Path
 from email.utils import parsedate_to_datetime
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from collections import deque
 from typing import Any
 import numpy as np
 import pandas as pd
@@ -19,6 +20,10 @@ SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.1"})
 CACHE: dict[tuple[str,str], tuple[float,list[str]]] = {}
 CACHE_LOCK = threading.Lock()
 REQUEST_LOCK = threading.Lock()
+HTTP_SEND_LOCK = threading.Lock()
+REQUEST_AUDIT_LOCK = threading.Lock()
+REQUEST_AUDIT = deque(maxlen=250)
+REQUEST_METRICS = {"sent": 0, "cache_hits": 0, "blocked_before_send": 0, "network_errors": 0}
 NEXT_REQUEST_AT = 0.0
 RATE_LIMIT_UNTIL = 0.0
 LAST_WEIGHT_HEADERS = {}
@@ -120,11 +125,33 @@ def rest_health():
 def _assert_rest_available():
     health = rest_health()
     if health["blocked"]:
+        with REQUEST_AUDIT_LOCK:
+            REQUEST_METRICS["blocked_before_send"] += 1
         raise BinanceRestBlocked(
             f"Binance REST circuit breaker is OPEN (HTTP {health['status']}). "
             f"All REST requests are paused for {health['retry_in_seconds']} more seconds. "
             f"WebSocket feeds and cached data may still be available."
         )
+
+def _audit_request(endpoint, status, elapsed_ms, weight_headers=None, error=None):
+    from urllib.parse import urlparse
+    parsed = urlparse(endpoint)
+    market = "Futures" if parsed.netloc.startswith("fapi.") else "Spot" if parsed.netloc.startswith("api.") else "Unknown"
+    item = {"at_ms": int(time.time()*1000), "market": market, "endpoint": parsed.path,
+            "status": status, "elapsed_ms": round(float(elapsed_ms), 1),
+            "weight_headers": dict(weight_headers or {}),
+            "error": str(error)[:180] if error else None,
+            "thread": threading.current_thread().name}
+    with REQUEST_AUDIT_LOCK:
+        REQUEST_AUDIT.append(item)
+        REQUEST_METRICS["network_errors" if status == "NETWORK_ERROR" else "sent"] += 1
+
+def rest_diagnostics(limit=50):
+    with REQUEST_AUDIT_LOCK:
+        return {"metrics": dict(REQUEST_METRICS),
+                "last_weight_headers": dict(LAST_WEIGHT_HEADERS),
+                "recent_requests": list(REQUEST_AUDIT)[-max(1,min(int(limit),250)):],
+                "audit_capacity": REQUEST_AUDIT.maxlen}
 
 def _request_weight(url: str, params: dict | None = None) -> int:
     """Conservative IP-weight estimates for the public endpoints used here."""
@@ -155,7 +182,10 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
     if cache_ttl>0:
         with HTTP_CACHE_LOCK:
             hit=HTTP_CACHE.get(key)
-            if hit and now-hit[0]<cache_ttl: return hit[1]
+            if hit and now-hit[0]<cache_ttl:
+                with REQUEST_AUDIT_LOCK:
+                    REQUEST_METRICS["cache_hits"] += 1
+                return hit[1]
     _assert_rest_available()
     weight=_request_weight(url,params)
     interval=60.0*weight/TARGET_WEIGHT_PER_MINUTE
@@ -174,11 +204,15 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
     # Recheck immediately before sending: another worker may have tripped the
     # breaker while this request was waiting in the weighted queue.
     _assert_rest_available()
-    try:
-        r=SESSION.get(url,params=params,timeout=timeout)
-    except requests.RequestException:
-        raise
     endpoint=url.split("?",1)[0]
+    send_started=time.monotonic()
+    try:
+        with HTTP_SEND_LOCK:
+            _assert_rest_available()
+            r=SESSION.get(url,params=params,timeout=timeout)
+    except requests.RequestException as exc:
+        _audit_request(endpoint, "NETWORK_ERROR", (time.monotonic()-send_started)*1000, error=exc)
+        raise
     with REQUEST_LOCK:
         LAST_WEIGHT_HEADERS={k:v for k,v in r.headers.items() if k.lower().startswith("x-mbx-used-weight")}
         for hk,hv in LAST_WEIGHT_HEADERS.items():
@@ -189,7 +223,9 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
                         NEXT_REQUEST_AT=max(NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
                 except (TypeError,ValueError):
                     pass
+    elapsed_ms=(time.monotonic()-send_started)*1000
     if r.status_code in (403,418,429):
+        _audit_request(endpoint, r.status_code, elapsed_ms, LAST_WEIGHT_HEADERS, r.text[:180] if r.text else None)
         detail=""
         try:
             payload=r.json()
@@ -238,6 +274,7 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
         REST_LAST_ENDPOINT=endpoint
         REST_LAST_STATUS=r.status_code
         REST_LAST_REQUEST_AT=int(time.time()*1000)
+    _audit_request(endpoint, r.status_code, elapsed_ms, LAST_WEIGHT_HEADERS)
     r.raise_for_status()
     data=r.json()
     if cache_ttl>0:
