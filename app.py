@@ -168,6 +168,8 @@ def start_all_market_scan(payload: dict):
     if mode == 'Futures' and quote != 'USDT': raise HTTPException(400, 'This build scans USDT-M perpetual Futures; choose USDT')
     try: symbols = [x['symbol'] for x in discover_symbols(mode, quote)]
     except Exception as e: raise HTTPException(502, f'Could not load Binance market universe: {e}')
+    if V2_ACTIVE_SESSION is not None or BACKTEST.get("running"):
+        raise HTTPException(409,"Another scanner/backtest job is active. Wait for it to finish before starting a legacy scan.")
     if not symbols: raise HTTPException(404, 'No active symbols found')
     with SCAN_ALL_LOCK:
         if SCAN_ALL['running']: raise HTTPException(409, 'An all-market scan is already running')
@@ -260,6 +262,13 @@ def v2_scan_start(payload: dict):
     strategies=list(dict.fromkeys(str(x) for x in payload.get("strategies",list(intraday_engine.STRATEGIES))))
     if quote not in intraday_engine.QUOTES and quote!="ALL": raise HTTPException(400,"Quote asset must be USDT, USDC, or USD")
     if mode=="Futures" and quote=="USD": raise HTTPException(400,"Choose USDT or USDC for USD-M perpetual Futures.")
+    # REST health is checked before symbol validation so a blocked exchange
+    # returns a clear 503 without attempting metadata discovery or validation.
+    rest_state=intraday_engine.rest_health()
+    if rest_state["blocked"]:
+        raise HTTPException(503, f"Binance REST temporarily paused (HTTP {rest_state['status']}); retry in {rest_state['retry_in_seconds']}s. WebSocket/live cached data remain available.")
+    if BACKTEST.get("running") or SCAN_ALL.get("running"):
+        raise HTTPException(409,"Another REST-intensive scanner/backtest job is active. Wait for it to finish before starting a scan.")
     if not tfs or any(x not in intraday_engine.TIMEFRAMES for x in tfs): raise HTTPException(400,"Choose supported candle timeframes.")
     if not strategies or any(x not in intraday_engine.STRATEGIES for x in strategies): raise HTTPException(400,"Choose at least one valid scoring setup")
     selected_symbols=payload.get("symbols")
@@ -278,11 +287,6 @@ def v2_scan_start(payload: dict):
             raise HTTPException(400,"Inactive or unsupported pair(s): "+", ".join(invalid[:10]))
     min_score=max(0,min(100,int(payload.get("min_score",65)))); capital=max(1.0,float(payload.get("capital",1000)))
     risk_pct=max(.05,min(2.0,float(payload.get("risk_pct",.5)))); leverage=max(1,min(50,int(payload.get("leverage",3))))
-    # Fail fast while Binance has an active REST restriction. This applies
-    # equally to the main scanner and GPT Bullseye, before either starts work.
-    rest_state=intraday_engine.rest_health()
-    if rest_state["blocked"]:
-        raise HTTPException(503, f"Binance REST temporarily paused (HTTP {rest_state['status']}); retry in {rest_state['retry_in_seconds']}s. WebSocket/live cached data remain available.")
     global V2_ACTIVE_SESSION
     state=_v2_state(session)
     now_ms=int(time.time()*1000)
@@ -453,6 +457,8 @@ def api_scan(req:ScanRequest):
     if req.mode not in ('Spot','Futures'): raise HTTPException(400,'mode must be Spot or Futures')
     symbols=[s.strip().upper() for s in req.symbols if s.strip()]
     if not symbols or len(symbols)>100: raise HTTPException(400,'Provide 1–100 symbols; use Scan All Markets for the full universe')
+    if V2_ACTIVE_SESSION is not None or SCAN_ALL.get("running") or BACKTEST.get("running"):
+        raise HTTPException(409,"Another scanner/backtest job is active. Wait for it to finish before starting a legacy scan.")
     if any(not s.endswith('USDT') or not s.replace('USDT','').isalnum() for s in symbols): raise HTTPException(400,'Only USDT pairs are supported')
     result=[]
     for sym in symbols: result.extend(scan_one(req.mode,sym,req))
@@ -461,6 +467,8 @@ def api_scan(req:ScanRequest):
 @app.post('/api/backtest/start')
 def start_backtest(payload:dict):
     if BACKTEST['running']: raise HTTPException(409,'A backtest is already running')
+    if V2_ACTIVE_SESSION is not None or SCAN_ALL.get("running"):
+        raise HTTPException(409,"A live scanner is active. Stop or finish it before starting a REST-intensive backtest.")
     days=int(payload.get('days',180)); symbols=','.join(payload.get('symbols',['BTCUSDT','ETHUSDT','SOLUSDT']))
     if days<30 or days>365: raise HTTPException(400,'days must be between 30 and 365')
     BACKTEST.update(running=True,done=False,error=None,log='',started=int(time.time()))
