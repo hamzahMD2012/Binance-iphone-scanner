@@ -15,6 +15,9 @@ class RestControllerTests(unittest.TestCase):
             scanner_engine.REST_BLOCKED_UNTIL = 0
             scanner_engine.REST_BLOCK_STATUS = None
             scanner_engine.REST_BLOCK_REASON = None
+        with scanner_engine.REQUEST_LOCK:
+            scanner_engine.NEXT_REQUEST_AT = 0.0
+            scanner_engine.RATE_LIMIT_UNTIL = 0.0
         with scanner_engine.REQUEST_AUDIT_LOCK:
             scanner_engine.REQUEST_AUDIT.clear()
             for key in scanner_engine.REQUEST_METRICS:
