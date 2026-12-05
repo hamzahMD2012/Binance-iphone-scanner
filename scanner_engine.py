@@ -1,6 +1,7 @@
 """Intraday all-market scanner. Public Binance market data only; never submits orders."""
 from __future__ import annotations
-import threading, time, re, os
+import threading, time, re, os, json
+from pathlib import Path
 from email.utils import parsedate_to_datetime
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from typing import Any
@@ -40,17 +41,67 @@ REST_LAST_STATUS = None
 REST_LAST_REQUEST_AT = None
 REST_CIRCUIT_LOCK = threading.Lock()
 
-# Preserve a known Binance ban across Render restarts/deploys. Set this only
-# from Binance's absolute "banned until" timestamp; it expires automatically.
-try:
-    _persisted_ban_ms = int(os.getenv("BINANCE_REST_BLOCKED_UNTIL_MS", "0") or 0)
-    if _persisted_ban_ms > int(time.time() * 1000):
-        REST_BLOCKED_UNTIL = _persisted_ban_ms / 1000.0
-        REST_BLOCK_STATUS = 418
-        REST_BLOCK_REASON = "Persisted Binance HTTP 418 ban; REST remains paused until the supplied expiry."
-        REST_BLOCKED_AT = int(time.time() * 1000)
-except (TypeError, ValueError):
-    pass
+# Persist the circuit-breaker expiry to the local filesystem so an ordinary
+# process restart does not immediately resume REST traffic. Render Free has an
+# ephemeral filesystem: this is restart protection, NOT durable protection
+# across instance replacement/redeploy. An explicit environment expiry remains
+# available as an operator-supplied fallback.
+REST_STATE_PATH = Path(os.getenv(
+    "BINANCE_REST_STATE_FILE",
+    str(Path(__file__).resolve().parent / "data" / "binance_rest_circuit.json")
+))
+
+def _load_rest_block():
+    global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON, REST_BLOCKED_AT
+    global REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
+    now_ms = int(time.time() * 1000)
+    candidates = []
+    try:
+        env_ms = int(os.getenv("BINANCE_REST_BLOCKED_UNTIL_MS", "0") or 0)
+        if env_ms > now_ms:
+            candidates.append({"blocked_until_ms": env_ms, "status": 418,
+                               "reason": "Operator-supplied Binance REST ban expiry"})
+    except (TypeError, ValueError):
+        pass
+    try:
+        if REST_STATE_PATH.exists():
+            saved = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
+            if int(saved.get("blocked_until_ms", 0)) > now_ms:
+                candidates.append(saved)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        # A corrupt/missing local state file must never prevent app startup.
+        pass
+    if candidates:
+        saved = max(candidates, key=lambda x: int(x.get("blocked_until_ms", 0)))
+        REST_BLOCKED_UNTIL = int(saved["blocked_until_ms"]) / 1000.0
+        REST_BLOCK_STATUS = saved.get("status", 418)
+        REST_BLOCK_REASON = str(saved.get("reason") or "Persisted Binance REST restriction")
+        REST_BLOCKED_AT = saved.get("blocked_at_ms") or now_ms
+        REST_LAST_ENDPOINT = saved.get("last_endpoint")
+        REST_LAST_STATUS = saved.get("last_status", REST_BLOCK_STATUS)
+        REST_LAST_REQUEST_AT = saved.get("last_request_at_ms", REST_BLOCKED_AT)
+
+def _persist_rest_block():
+    payload = {
+        "blocked_until_ms": int(REST_BLOCKED_UNTIL * 1000),
+        "status": REST_BLOCK_STATUS,
+        "reason": REST_BLOCK_REASON,
+        "blocked_at_ms": REST_BLOCKED_AT,
+        "last_endpoint": REST_LAST_ENDPOINT,
+        "last_status": REST_LAST_STATUS,
+        "last_request_at_ms": REST_LAST_REQUEST_AT,
+    }
+    try:
+        REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        temporary = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".tmp")
+        temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        os.replace(temporary, REST_STATE_PATH)
+    except OSError:
+        # Keep the in-memory circuit breaker active even if the filesystem is
+        # read-only or unavailable. Health diagnostics still expose the block.
+        pass
+
+_load_rest_block()
 
 class BinanceRestBlocked(RuntimeError):
     pass
@@ -175,6 +226,7 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
             REST_LAST_ENDPOINT=endpoint
             REST_LAST_STATUS=r.status_code
             REST_LAST_REQUEST_AT=int(time.time()*1000)
+            _persist_rest_block()
         with REQUEST_LOCK:
             RATE_LIMIT_UNTIL=max(RATE_LIMIT_UNTIL,time.monotonic()+wait_seconds)
             NEXT_REQUEST_AT=max(NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
