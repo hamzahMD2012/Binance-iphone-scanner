@@ -76,6 +76,15 @@ Without VAPID configuration, the in-app alert inbox and foreground notifications
 - Leverage choices from 1x to 50x are sizing assumptions only. The app remains read-only and never places orders or changes account leverage.
 
 
+## Scanner execution and Binance rate-limit architecture
+
+- The live scanner uses one shared in-process REST scheduler and circuit breaker for symbol discovery, market snapshots, candle fallback and Futures open-interest requests. A Binance 403/418/429 pauses subsequent REST requests; WebSocket market feeds remain separate and may continue.
+- Pair analysis uses a rolling worker queue with at most three in-flight pair tasks. It does not enqueue the entire exchange universe as thousands of futures, and it stops scheduling new pairs when the user cancels or the REST circuit breaker opens.
+- The API rejects new scan/backtest starts when another REST-intensive job is already marked active. This is an application-level guard for a single Render web process, not a distributed lock; multiple Render instances would require a shared queue/lock and shared rate-limit state.
+- A full-market run can still take a long time: the WebSocket candle subscription is intentionally capped, and symbols/timeframes without fresh streamed candles use the shared REST fallback. Do not repeatedly restart full-market scans while a scan is in progress or while Binance reports a restriction.
+- A 418 ban is an exchange/IP-level restriction. Code changes cannot shorten an existing ban. Do not restart or redeploy to try to clear it; wait for Binance's stated expiry. A restart can also reset in-memory scheduler/cache state unless the ban expiry is explicitly persisted by the host.
+- The included Render free deployment is a single-process prototype. Reliable multi-instance operation needs a dedicated worker, durable job state, shared Redis/Postgres coordination, and one global IP-weight budget across all services sharing the same egress IP.
+
 ## Full-market intraday scanner (v2)
 - Default quote selection is **ALL** available USDT, USDC and USD pairs for Spot; Futures scans active USDT/USDC USD-M perpetuals. USD coin-margined contracts are not implemented.
 - Spot produces BUY and bearish SELL/exit alerts (Spot SELL is not short selling). Futures produces separate LONG and SHORT opportunities with isolated-margin position-sizing assumptions.
