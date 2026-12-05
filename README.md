@@ -6,15 +6,15 @@ A responsive Progressive Web App backed by FastAPI. It is designed to be opened 
 - Uses public Binance market-data endpoints only.
 - Does not ask for Binance API keys, account credentials, or trading permissions.
 - No order, transfer, account, leverage-setting, or margin-setting endpoints are implemented. The Futures workflow is designed exclusively for USDⓈ-M perpetuals with isolated-margin sizing assumptions; the scanner cannot verify or enforce the margin mode selected in the user’s Binance account.
-- Spot is long-only; USDT-M Futures analysis supports long and short.
+- Spot produces bullish BUY and bearish SELL/exit alerts; it never opens a short position. USDT-M perpetual Futures analysis supports separate LONG and SHORT opportunities.
 - Position sizes are hypothetical estimates from manually entered capital/risk inputs.
 - Scores are confluence scores, not probabilities or guarantees.
 
 ## Features in this build
 - Mobile-first PWA shell and desktop-responsive dashboard.
-- Dynamic full-universe scans of all active Binance Spot pairs (USDT, USDC, USD) or USD-M perpetual Futures pairs (USDT, USDC); no selected-pair watchlist is required.
+- Dynamic full-universe scans of all active Binance Spot pairs (USDT, USDC, USD) or USD-M perpetual Futures pairs (USDT, USDC). All pairs are selected by default; searchable pair pickers in both Full-market and Bullseye scans allow optional individual/multiple-pair selection or clearing/restoring the full universe.
 - Separate Spot BUY/SELL-exit scoring and isolated-margin-only USDⓈ-M perpetual Futures LONG/SHORT scoring; intraday-only 1m, 5m, 15m, 30m, 1h, 2h and 4h candle choices.
-- Selectable/deselectable confluence components, 0–100 opportunity scores, entry/stop/take-profit levels, volume, spread, 1h/4h/24h changes, Futures funding/open interest/mark-index basis, position sizing and calculators.
+- Selectable/deselectable Spot and Futures playbooks, 0–100 opportunity scores, entry/stop/take-profit levels, volume, spread, 1h/4h/24h changes, Futures funding/open interest/mark-index basis, position sizing and calculators.
 - Browser notification permission and qualified-signal notifications while the app is open.
 - Legacy cloud alert monitor is separate from the new all-market scanner and is disabled in the current full-market build to avoid scanning a fixed coin list.
 - 90/180/365-day backtest runner using the bundled historical script; results table appears after it finishes.
@@ -54,7 +54,7 @@ The bundled 180-day script is an approximate reconstruction of the v4 rules. It 
 ## Important operational notes
 - This package has been syntax-checked locally, but live Binance connectivity and a completed 180-day backtest have not been verified in this environment.
 - A 180-day 1-minute backtest over 6 market/pair datasets can require substantial time, bandwidth, and disk. Run one backtest at a time.
-- Cloud monitor defaults to BTCUSDT, ETHUSDT, SOLUSDT in Spot and Futures every 60 seconds. Manual scan watchlist is configurable.
+- The legacy cloud monitor defaults to BTCUSDT, ETHUSDT and SOLUSDT in Spot and Futures every 60 seconds. The v2 dashboard scanner is independent and scans the selected full market universe.
 - Browser alerts are not a substitute for exchange risk controls. This app does not execute or manage trades.
 
 ## True iPhone push alerts (optional cloud setup)
@@ -67,7 +67,7 @@ This build includes Web Push subscription and delivery support. To enable notifi
 Without VAPID configuration, the in-app alert inbox and foreground notifications still work, but closed-app push delivery is unavailable.
 
 
-## Dynamic all-market refresh (v1.1)
+## Legacy dynamic all-market API (v1.1; retained for compatibility)
 - Active Spot symbol discovery by USDT, USDC, or USD quote asset; active USDT-M perpetual Futures discovery by USDT.
 - Background all-market scan endpoint with live progress and conservative three-worker concurrency. Manual scans support up to 100 pairs; use Scan All Markets for the full universe.
 - Futures signals include funding rate and current open interest; signals include 1-hour and 4-hour candle changes alongside 24-hour ticker change.
@@ -75,6 +75,15 @@ Without VAPID configuration, the in-app alert inbox and foreground notifications
 - Full-market scans take time and are subject to Binance public API rate limits. Do not run all-market scans on a one-second cadence.
 - Leverage choices from 1x to 50x are sizing assumptions only. The app remains read-only and never places orders or changes account leverage.
 
+
+## Scanner execution and Binance rate-limit architecture
+
+- All application Binance REST traffic (V2 scans, legacy scans, symbol discovery, backtest data fetches and Futures metrics) routes through `scanner_engine.get_json`, the shared process-wide request controller. It applies a weighted request schedule, serializes actual HTTP sends, honors observed IP-weight headers, shares a response cache, opens a global circuit breaker on 403/418/429, and records a bounded in-memory audit trail. `/api/v2/rest-diagnostics` exposes recent endpoint/status/latency/weight metadata without credentials. This is process-local; separate Render instances/services still need shared external coordination and one IP-wide budget.
+- Pair analysis uses a rolling worker queue with at most three in-flight pair tasks. It does not enqueue the entire exchange universe as thousands of futures, and it stops scheduling new pairs when the user cancels or the REST circuit breaker opens.
+- The API rejects new scan/backtest starts when another REST-intensive job is already marked active. This is an application-level guard for a single Render web process, not a distributed lock; multiple Render instances would require a shared queue/lock and shared rate-limit state.
+- A full-market run can still take a long time: the WebSocket candle subscription is intentionally capped, and symbols/timeframes without fresh streamed candles use the shared REST fallback. Do not repeatedly restart full-market scans while a scan is in progress or while Binance reports a restriction.
+- A 418 ban is an exchange/IP-level restriction. Code changes cannot shorten an existing ban. Do not restart or redeploy to try to clear it; wait for Binance's stated expiry. The REST circuit-breaker expiry is written atomically to `data/binance_rest_circuit.json` (override with `BINANCE_REST_STATE_FILE`) and restored after an ordinary process restart. `BINANCE_REST_BLOCKED_UNTIL_MS` remains an operator-supplied absolute-expiry fallback. Render Free uses an ephemeral filesystem, so this local file is not durable across instance replacement/redeploy; use a persistent disk or external shared store for that stronger guarantee.
+- The included Render free deployment is a single-process prototype. Reliable multi-instance operation needs a dedicated worker, durable job state, shared Redis/Postgres coordination, and one global IP-weight budget across all services sharing the same egress IP.
 
 ## Full-market intraday scanner (v2)
 - Default quote selection is **ALL** available USDT, USDC and USD pairs for Spot; Futures scans active USDT/USDC USD-M perpetuals. USD coin-margined contracts are not implemented.

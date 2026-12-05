@@ -1,8 +1,10 @@
 """Intraday all-market scanner. Public Binance market data only; never submits orders."""
 from __future__ import annotations
-import threading, time, re, os
+import threading, time, re, os, json
+from pathlib import Path
 from email.utils import parsedate_to_datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from collections import deque
 from typing import Any
 import numpy as np
 import pandas as pd
@@ -18,6 +20,10 @@ SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.1"})
 CACHE: dict[tuple[str,str], tuple[float,list[str]]] = {}
 CACHE_LOCK = threading.Lock()
 REQUEST_LOCK = threading.Lock()
+HTTP_SEND_LOCK = threading.Lock()
+REQUEST_AUDIT_LOCK = threading.Lock()
+REQUEST_AUDIT = deque(maxlen=250)
+REQUEST_METRICS = {"sent": 0, "cache_hits": 0, "blocked_before_send": 0, "network_errors": 0}
 NEXT_REQUEST_AT = 0.0
 RATE_LIMIT_UNTIL = 0.0
 LAST_WEIGHT_HEADERS = {}
@@ -40,17 +46,67 @@ REST_LAST_STATUS = None
 REST_LAST_REQUEST_AT = None
 REST_CIRCUIT_LOCK = threading.Lock()
 
-# Preserve a known Binance ban across Render restarts/deploys. Set this only
-# from Binance's absolute "banned until" timestamp; it expires automatically.
-try:
-    _persisted_ban_ms = int(os.getenv("BINANCE_REST_BLOCKED_UNTIL_MS", "0") or 0)
-    if _persisted_ban_ms > int(time.time() * 1000):
-        REST_BLOCKED_UNTIL = _persisted_ban_ms / 1000.0
-        REST_BLOCK_STATUS = 418
-        REST_BLOCK_REASON = "Persisted Binance HTTP 418 ban; REST remains paused until the supplied expiry."
-        REST_BLOCKED_AT = int(time.time() * 1000)
-except (TypeError, ValueError):
-    pass
+# Persist the circuit-breaker expiry to the local filesystem so an ordinary
+# process restart does not immediately resume REST traffic. Render Free has an
+# ephemeral filesystem: this is restart protection, NOT durable protection
+# across instance replacement/redeploy. An explicit environment expiry remains
+# available as an operator-supplied fallback.
+REST_STATE_PATH = Path(os.getenv(
+    "BINANCE_REST_STATE_FILE",
+    str(Path(__file__).resolve().parent / "data" / "binance_rest_circuit.json")
+))
+
+def _load_rest_block():
+    global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON, REST_BLOCKED_AT
+    global REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
+    now_ms = int(time.time() * 1000)
+    candidates = []
+    try:
+        env_ms = int(os.getenv("BINANCE_REST_BLOCKED_UNTIL_MS", "0") or 0)
+        if env_ms > now_ms:
+            candidates.append({"blocked_until_ms": env_ms, "status": 418,
+                               "reason": "Operator-supplied Binance REST ban expiry"})
+    except (TypeError, ValueError):
+        pass
+    try:
+        if REST_STATE_PATH.exists():
+            saved = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
+            if int(saved.get("blocked_until_ms", 0)) > now_ms:
+                candidates.append(saved)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        # A corrupt/missing local state file must never prevent app startup.
+        pass
+    if candidates:
+        saved = max(candidates, key=lambda x: int(x.get("blocked_until_ms", 0)))
+        REST_BLOCKED_UNTIL = int(saved["blocked_until_ms"]) / 1000.0
+        REST_BLOCK_STATUS = saved.get("status", 418)
+        REST_BLOCK_REASON = str(saved.get("reason") or "Persisted Binance REST restriction")
+        REST_BLOCKED_AT = saved.get("blocked_at_ms") or now_ms
+        REST_LAST_ENDPOINT = saved.get("last_endpoint")
+        REST_LAST_STATUS = saved.get("last_status", REST_BLOCK_STATUS)
+        REST_LAST_REQUEST_AT = saved.get("last_request_at_ms", REST_BLOCKED_AT)
+
+def _persist_rest_block():
+    payload = {
+        "blocked_until_ms": int(REST_BLOCKED_UNTIL * 1000),
+        "status": REST_BLOCK_STATUS,
+        "reason": REST_BLOCK_REASON,
+        "blocked_at_ms": REST_BLOCKED_AT,
+        "last_endpoint": REST_LAST_ENDPOINT,
+        "last_status": REST_LAST_STATUS,
+        "last_request_at_ms": REST_LAST_REQUEST_AT,
+    }
+    try:
+        REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        temporary = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".tmp")
+        temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        os.replace(temporary, REST_STATE_PATH)
+    except OSError:
+        # Keep the in-memory circuit breaker active even if the filesystem is
+        # read-only or unavailable. Health diagnostics still expose the block.
+        pass
+
+_load_rest_block()
 
 class BinanceRestBlocked(RuntimeError):
     pass
@@ -69,11 +125,33 @@ def rest_health():
 def _assert_rest_available():
     health = rest_health()
     if health["blocked"]:
+        with REQUEST_AUDIT_LOCK:
+            REQUEST_METRICS["blocked_before_send"] += 1
         raise BinanceRestBlocked(
             f"Binance REST circuit breaker is OPEN (HTTP {health['status']}). "
             f"All REST requests are paused for {health['retry_in_seconds']} more seconds. "
             f"WebSocket feeds and cached data may still be available."
         )
+
+def _audit_request(endpoint, status, elapsed_ms, weight_headers=None, error=None):
+    from urllib.parse import urlparse
+    parsed = urlparse(endpoint)
+    market = "Futures" if parsed.netloc.startswith("fapi.") else "Spot" if parsed.netloc.startswith("api.") else "Unknown"
+    item = {"at_ms": int(time.time()*1000), "market": market, "endpoint": parsed.path,
+            "status": status, "elapsed_ms": round(float(elapsed_ms), 1),
+            "weight_headers": dict(weight_headers or {}),
+            "error": str(error)[:180] if error else None,
+            "thread": threading.current_thread().name}
+    with REQUEST_AUDIT_LOCK:
+        REQUEST_AUDIT.append(item)
+        REQUEST_METRICS["network_errors" if status == "NETWORK_ERROR" else "sent"] += 1
+
+def rest_diagnostics(limit=50):
+    with REQUEST_AUDIT_LOCK:
+        return {"metrics": dict(REQUEST_METRICS),
+                "last_weight_headers": dict(LAST_WEIGHT_HEADERS),
+                "recent_requests": list(REQUEST_AUDIT)[-max(1,min(int(limit),250)):],
+                "audit_capacity": REQUEST_AUDIT.maxlen}
 
 def _request_weight(url: str, params: dict | None = None) -> int:
     """Conservative IP-weight estimates for the public endpoints used here."""
@@ -104,7 +182,10 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
     if cache_ttl>0:
         with HTTP_CACHE_LOCK:
             hit=HTTP_CACHE.get(key)
-            if hit and now-hit[0]<cache_ttl: return hit[1]
+            if hit and now-hit[0]<cache_ttl:
+                with REQUEST_AUDIT_LOCK:
+                    REQUEST_METRICS["cache_hits"] += 1
+                return hit[1]
     _assert_rest_available()
     weight=_request_weight(url,params)
     interval=60.0*weight/TARGET_WEIGHT_PER_MINUTE
@@ -123,11 +204,15 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
     # Recheck immediately before sending: another worker may have tripped the
     # breaker while this request was waiting in the weighted queue.
     _assert_rest_available()
-    try:
-        r=SESSION.get(url,params=params,timeout=timeout)
-    except requests.RequestException:
-        raise
     endpoint=url.split("?",1)[0]
+    send_started=time.monotonic()
+    try:
+        with HTTP_SEND_LOCK:
+            _assert_rest_available()
+            r=SESSION.get(url,params=params,timeout=timeout)
+    except requests.RequestException as exc:
+        _audit_request(endpoint, "NETWORK_ERROR", (time.monotonic()-send_started)*1000, error=exc)
+        raise
     with REQUEST_LOCK:
         LAST_WEIGHT_HEADERS={k:v for k,v in r.headers.items() if k.lower().startswith("x-mbx-used-weight")}
         for hk,hv in LAST_WEIGHT_HEADERS.items():
@@ -138,7 +223,9 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
                         NEXT_REQUEST_AT=max(NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
                 except (TypeError,ValueError):
                     pass
+    elapsed_ms=(time.monotonic()-send_started)*1000
     if r.status_code in (403,418,429):
+        _audit_request(endpoint, r.status_code, elapsed_ms, LAST_WEIGHT_HEADERS, r.text[:180] if r.text else None)
         detail=""
         try:
             payload=r.json()
@@ -175,6 +262,7 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
             REST_LAST_ENDPOINT=endpoint
             REST_LAST_STATUS=r.status_code
             REST_LAST_REQUEST_AT=int(time.time()*1000)
+            _persist_rest_block()
         with REQUEST_LOCK:
             RATE_LIMIT_UNTIL=max(RATE_LIMIT_UNTIL,time.monotonic()+wait_seconds)
             NEXT_REQUEST_AT=max(NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
@@ -186,6 +274,7 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
         REST_LAST_ENDPOINT=endpoint
         REST_LAST_STATUS=r.status_code
         REST_LAST_REQUEST_AT=int(time.time()*1000)
+    _audit_request(endpoint, r.status_code, elapsed_ms, LAST_WEIGHT_HEADERS)
     r.raise_for_status()
     data=r.json()
     if cache_ttl>0:
@@ -590,12 +679,23 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
     return out
 
 def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str], capital: float,
-             risk_pct: float, leverage: int, min_score: int, progress=None, cancel_check=None):
+             risk_pct: float, leverage: int, min_score: int, progress=None, cancel_check=None,
+             selected_symbols: list[str] | None = None):
     # Refuse immediately during a Binance restriction; do not discover symbols or schedule workers.
     health=rest_health()
     if health["blocked"]:
         raise BinanceRestBlocked(f"Binance REST blocked (HTTP {health['status']}); {health['retry_in_seconds']}s remain. WebSocket feeds may continue.")
     pairs=universe(mode,quote)
+    universe_count=len(pairs)
+    if selected_symbols is not None:
+        requested=list(dict.fromkeys(str(s).strip().upper() for s in selected_symbols if str(s).strip()))
+        invalid=sorted(set(requested).difference(pairs))
+        if invalid:
+            raise ValueError("Selected symbols are not active in the requested Binance market: "+", ".join(invalid[:10]))
+        if not requested:
+            raise ValueError("Select at least one active Binance pair, or choose all pairs.")
+        selected=set(requested)
+        pairs=[symbol for symbol in pairs if symbol in selected]
     ticks,books,premiums=snapshot(mode)
     # Prefer the live all-market WebSocket last price when the feed and symbol
     # update are fresh; REST 24h statistics and book snapshots remain available.
@@ -648,34 +748,60 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 row["open_interest"]=oi_value
                 row["open_interest_notional"]=oi_value*float(row["mark_price"] or row["price"])
         return rows
-    # Bounded workers + shared throttle; progress updates as every pair completes.
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        futures={pool.submit(work,s):s for s in candidates}
-        done=0
-        for future in as_completed(futures):
+    # Bounded rolling work queue + shared throttle. Do not enqueue the entire
+    # exchange universe: keep at most one small batch in memory, stop scheduling
+    # immediately on cancellation or a REST circuit-breaker trip, and let only
+    # the currently in-flight requests finish.
+    worker_count=3
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        symbols_iter=iter(candidates)
+        pending={}
+        def submit_next():
             if cancel_check and cancel_check():
-                for pending in futures: pending.cancel()
-                break
+                return False
             try:
-                results.extend(future.result())
-            except BinanceRestBlocked as exc:
-                # One restriction opens the shared breaker. Cancel queued work immediately;
-                # in-flight workers recheck the breaker before sending another REST request.
-                results.append({"mode":mode,"symbol":futures[future],"error":str(exc)})
-                for pending in futures: pending.cancel()
-                if progress: progress(done,len(candidates),results)
+                symbol=next(symbols_iter)
+            except StopIteration:
+                return False
+            pending[pool.submit(work,symbol)]=symbol
+            return True
+        for _ in range(worker_count):
+            if not submit_next():
                 break
-            except Exception as exc:
-                results.append({"mode":mode,"symbol":futures[future],"error":str(exc)})
-            done+=1
-            if progress: progress(done,len(candidates),results)
+        done=0
+        rest_blocked=False
+        while pending:
             if cancel_check and cancel_check():
-                for pending in futures: pending.cancel()
+                for future in pending:
+                    future.cancel()
                 break
+            completed,_=wait(tuple(pending),return_when=FIRST_COMPLETED)
+            for future in completed:
+                symbol=pending.pop(future)
+                try:
+                    results.extend(future.result())
+                except BinanceRestBlocked as exc:
+                    results.append({"mode":mode,"symbol":symbol,"error":str(exc)})
+                    rest_blocked=True
+                    break
+                except Exception as exc:
+                    results.append({"mode":mode,"symbol":symbol,"error":str(exc)})
+                done+=1
+                if progress:
+                    progress(done,len(candidates),results)
+            if rest_blocked or (cancel_check and cancel_check()):
+                for future in pending:
+                    future.cancel()
+                break
+            # Refill only the slots that have actually completed. This avoids
+            # thousands of queued futures and prevents new work after a stop.
+            while len(pending)<worker_count and submit_next():
+                pass
     results.sort(key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)
     scan_error=next((x["error"] for x in results if x.get("error") and "Binance REST" in x["error"]),None)
-    return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"processed":done,
-            "signals":results,"error":scan_error,"generated_at":int(time.time()*1000)}
+    return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"universe_pairs":universe_count,
+            "selected_pairs":len(pairs),"processed":done,"signals":results,"error":scan_error,
+            "generated_at":int(time.time()*1000)}
 
 def live_prices(mode: str):
     base,path=(FUT,"/fapi/v1/ticker/price") if mode=="Futures" else (SPOT,"/api/v3/ticker/price")

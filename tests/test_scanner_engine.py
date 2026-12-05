@@ -1,6 +1,8 @@
 import unittest
+from unittest.mock import patch
 import numpy as np
 import pandas as pd
+import scanner_engine
 from scanner_engine import score_side
 
 class ScoringTests(unittest.TestCase):
@@ -27,6 +29,35 @@ class ScoringTests(unittest.TestCase):
     def test_futures_directions_match_spot_directional_logic(self):
         self.assertEqual(score_side(self.frame,"LONG"),score_side(self.frame,"BUY"))
         self.assertEqual(score_side(self.frame,"SHORT"),score_side(self.frame,"SELL"))
+
+class PairSelectionTests(unittest.TestCase):
+    @patch("scanner_engine.scan_pair")
+    @patch("candle_streams.subscribe_universe")
+    @patch("scanner_engine.snapshot")
+    @patch("scanner_engine.universe", return_value=["BTCUSDT", "ETHUSDT", "SOLUSDT"])
+    def test_selected_pairs_limit_scan_without_changing_universe(self, mock_universe, mock_snapshot, _ws, mock_scan):
+        mock_snapshot.return_value = (
+            {s: {"lastPrice": 1, "quoteVolume": 1000000} for s in ["BTCUSDT", "ETHUSDT", "SOLUSDT"]},
+            {s: {"bidPrice": 1, "askPrice": 1.001} for s in ["BTCUSDT", "ETHUSDT", "SOLUSDT"]},
+            {},
+        )
+        mock_scan.side_effect = lambda mode, quote, symbol, *args, **kwargs: [{"symbol": symbol}]
+        result = scanner_engine.run_scan(
+            "Spot", "USDT", ["1m"], ["trend_pullback"], 1000, .5, 3, 65,
+            selected_symbols=["ethusdt", "BTCUSDT", "ETHUSDT"],
+        )
+        self.assertEqual(result["universe_pairs"], 3)
+        self.assertEqual(result["total_pairs"], 2)
+        self.assertEqual(result["processed"], 2)
+        self.assertEqual({x["symbol"] for x in result["signals"]}, {"BTCUSDT", "ETHUSDT"})
+
+    @patch("scanner_engine.universe", return_value=["BTCUSDT", "ETHUSDT"])
+    def test_rejects_unknown_selected_pair(self, _universe):
+        with self.assertRaisesRegex(ValueError, "not active"):
+            scanner_engine.run_scan(
+                "Spot", "USDT", ["1m"], ["trend_pullback"], 1000, .5, 3, 65,
+                selected_symbols=["NOTREALUSDT"],
+            )
 
 if __name__ == "__main__":
     unittest.main()

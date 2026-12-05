@@ -168,6 +168,8 @@ def start_all_market_scan(payload: dict):
     if mode == 'Futures' and quote != 'USDT': raise HTTPException(400, 'This build scans USDT-M perpetual Futures; choose USDT')
     try: symbols = [x['symbol'] for x in discover_symbols(mode, quote)]
     except Exception as e: raise HTTPException(502, f'Could not load Binance market universe: {e}')
+    if V2_ACTIVE_SESSION is not None or BACKTEST.get("running"):
+        raise HTTPException(409,"Another scanner/backtest job is active. Wait for it to finish before starting a legacy scan.")
     if not symbols: raise HTTPException(404, 'No active symbols found')
     with SCAN_ALL_LOCK:
         if SCAN_ALL['running']: raise HTTPException(409, 'An all-market scan is already running')
@@ -213,11 +215,43 @@ def _v2_state(session):
         return V2_SCAN_SESSIONS[session]
 @app.get("/api/v2/universe")
 def v2_universe(mode: str = "Spot", quote_asset: str = "USDT"):
+    # Serve a clearly marked stale in-process universe cache during a Binance
+    # restriction, but never represent it as current or allow it to imply that
+    # a scan can run. If no cache exists, return 503 with the breaker details.
     try:
+        health=intraday_engine.rest_health()
+        if health["blocked"]:
+            mode=mode.title(); quote=quote_asset.upper()
+            if mode not in ("Spot","Futures") or (quote not in intraday_engine.QUOTES and quote!="ALL"):
+                raise HTTPException(400,"Choose Spot or Futures and a supported quote asset.")
+            with intraday_engine.CACHE_LOCK:
+                if quote=="ALL":
+                    assets=("USDT","USDC","USD") if mode=="Spot" else ("USDT","USDC")
+                    cached=sorted(set(sym for asset in assets for sym in intraday_engine.CACHE.get((mode,asset),(0,[]))[1]))
+                else:
+                    cached=list(intraday_engine.CACHE.get((mode,quote),(0,[]))[1])
+            if cached:
+                return {"mode":mode,"quote_asset":quote,"count":len(cached),"symbols":cached,
+                        "stale":True,"scan_available":False,"rest":health,
+                        "message":"Showing previously cached symbols only. Full scans are paused while Binance REST is blocked."}
+            raise HTTPException(status_code=503,detail={
+                "code":"BINANCE_REST_BLOCKED","message":"Binance REST is blocked; no cached active-pair universe is available.",
+                "retry_in_seconds":health["retry_in_seconds"],"status":health["status"],
+                "scan_available":False,"live_feeds_may_continue":True})
         pairs=intraday_engine.universe(mode,quote_asset)
-        return {"mode":mode,"quote_asset":quote_asset.upper(),"count":len(pairs),"symbols":pairs}
-    except ValueError as e: raise HTTPException(400,str(e))
-    except Exception as e: raise HTTPException(502,f"Binance symbol discovery failed: {e}")
+        return {"mode":mode,"quote_asset":quote_asset.upper(),"count":len(pairs),"symbols":pairs,
+                "stale":False,"scan_available":True}
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(400,str(e))
+    except intraday_engine.BinanceRestBlocked as e:
+        health=intraday_engine.rest_health()
+        raise HTTPException(status_code=503,detail={"code":"BINANCE_REST_BLOCKED","message":str(e),
+            "retry_in_seconds":health["retry_in_seconds"],"status":health["status"],
+            "scan_available":False,"live_feeds_may_continue":True})
+    except Exception as e:
+        raise HTTPException(502,f"Binance symbol discovery failed: {e}")
 @app.post("/api/v2/scan/start")
 def v2_scan_start(payload: dict):
     mode=str(payload.get("mode","Spot")).title(); quote=str(payload.get("quote_asset","USDT")).upper()
@@ -228,15 +262,31 @@ def v2_scan_start(payload: dict):
     strategies=list(dict.fromkeys(str(x) for x in payload.get("strategies",list(intraday_engine.STRATEGIES))))
     if quote not in intraday_engine.QUOTES and quote!="ALL": raise HTTPException(400,"Quote asset must be USDT, USDC, or USD")
     if mode=="Futures" and quote=="USD": raise HTTPException(400,"Choose USDT or USDC for USD-M perpetual Futures.")
-    if not tfs or any(x not in intraday_engine.TIMEFRAMES for x in tfs): raise HTTPException(400,"Choose supported candle timeframes.")
-    if not strategies or any(x not in intraday_engine.STRATEGIES for x in strategies): raise HTTPException(400,"Choose at least one valid scoring setup")
-    min_score=max(0,min(100,int(payload.get("min_score",65)))); capital=max(1.0,float(payload.get("capital",1000)))
-    risk_pct=max(.05,min(2.0,float(payload.get("risk_pct",.5)))); leverage=max(1,min(50,int(payload.get("leverage",3))))
-    # Fail fast while Binance has an active REST restriction. This applies
-    # equally to the main scanner and GPT Bullseye, before either starts work.
+    # REST health is checked before symbol validation so a blocked exchange
+    # returns a clear 503 without attempting metadata discovery or validation.
     rest_state=intraday_engine.rest_health()
     if rest_state["blocked"]:
         raise HTTPException(503, f"Binance REST temporarily paused (HTTP {rest_state['status']}); retry in {rest_state['retry_in_seconds']}s. WebSocket/live cached data remain available.")
+    if BACKTEST.get("running") or SCAN_ALL.get("running"):
+        raise HTTPException(409,"Another REST-intensive scanner/backtest job is active. Wait for it to finish before starting a scan.")
+    if not tfs or any(x not in intraday_engine.TIMEFRAMES for x in tfs): raise HTTPException(400,"Choose supported candle timeframes.")
+    if not strategies or any(x not in intraday_engine.STRATEGIES for x in strategies): raise HTTPException(400,"Choose at least one valid scoring setup")
+    selected_symbols=payload.get("symbols")
+    if selected_symbols is not None:
+        if not isinstance(selected_symbols,list) or len(selected_symbols)>5000:
+            raise HTTPException(400,"symbols must be a list of up to 5,000 active Binance pairs")
+        selected_symbols=list(dict.fromkeys(str(s).strip().upper() for s in selected_symbols if str(s).strip()))
+        if not selected_symbols:
+            raise HTTPException(400,"Select at least one pair, or choose all active pairs")
+        try:
+            active_symbols=set(intraday_engine.universe(mode,quote))
+        except Exception as e:
+            raise HTTPException(502,f"Could not validate selected Binance pairs: {e}")
+        invalid=sorted(set(selected_symbols).difference(active_symbols))
+        if invalid:
+            raise HTTPException(400,"Inactive or unsupported pair(s): "+", ".join(invalid[:10]))
+    min_score=max(0,min(100,int(payload.get("min_score",65)))); capital=max(1.0,float(payload.get("capital",1000)))
+    risk_pct=max(.05,min(2.0,float(payload.get("risk_pct",.5)))); leverage=max(1,min(50,int(payload.get("leverage",3))))
     global V2_ACTIVE_SESSION
     state=_v2_state(session)
     now_ms=int(time.time()*1000)
@@ -263,7 +313,7 @@ def v2_scan_start(payload: dict):
                 state.update(running=False,done=True,error="Previous scan timed out or stopped reporting progress. Start a fresh scan.",finished_at=now_ms)
             else:
                 raise HTTPException(409,f"{session} scan is already running")
-        state.update(running=True,done=False,error=None,progress=0,total=0,mode=mode,session=session,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,started_at=now_ms,last_progress_at=now_ms,scan_token=scan_token,finished_at=None,stop_requested=False)
+        state.update(running=True,done=False,error=None,progress=0,total=0,mode=mode,session=session,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,selected_symbols=selected_symbols,started_at=now_ms,last_progress_at=now_ms,scan_token=scan_token,finished_at=None,stop_requested=False)
         V2_CANCEL_EVENTS[session]=threading.Event()
         cancel_event=V2_CANCEL_EVENTS[session]
         V2_ACTIVE_SESSION=session
@@ -279,7 +329,7 @@ def v2_scan_start(payload: dict):
     def worker():
         global V2_ACTIVE_SESSION
         try:
-            result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress,cancel_check=cancel_event.is_set)
+            result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress,cancel_check=cancel_event.is_set,selected_symbols=selected_symbols)
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token:
                     state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],error=result.get("error"),generated_at=result["generated_at"],last_progress_at=int(time.time()*1000))
@@ -295,7 +345,9 @@ def v2_scan_start(payload: dict):
                     if V2_ACTIVE_SESSION==session: V2_ACTIVE_SESSION=None
                     V2_CANCEL_EVENTS.pop(session,None)
     threading.Thread(target=worker,name="binance-"+session,daemon=True).start()
-    return {"started":True,"mode":mode,"session":session,"quote_asset":quote,"timeframes":tfs,"strategies":strategies,"message":"Scanning this market/session independently."}
+    return {"started":True,"mode":mode,"session":session,"quote_asset":quote,"timeframes":tfs,"strategies":strategies,
+            "selected_pairs":len(selected_symbols) if selected_symbols is not None else None,
+            "message":"Scanning the selected active pairs." if selected_symbols is not None else "Scanning all active pairs in this market."}
 @app.post("/api/v2/scan/stop")
 def v2_scan_stop(payload: dict):
     session=str(payload.get("session",""))
@@ -347,6 +399,11 @@ def start_public_market_streams():
 def v2_rest_health():
     # Local diagnostics only; never makes a Binance request.
     return intraday_engine.rest_health()
+
+@app.get("/api/v2/rest-diagnostics")
+def v2_rest_diagnostics(limit: int = 50):
+    # Bounded in-memory request audit; contains endpoint paths, not credentials.
+    return intraday_engine.rest_diagnostics(limit=limit)
 
 @app.get("/api/v2/feed-health")
 def v2_feed_health():
@@ -405,6 +462,8 @@ def api_scan(req:ScanRequest):
     if req.mode not in ('Spot','Futures'): raise HTTPException(400,'mode must be Spot or Futures')
     symbols=[s.strip().upper() for s in req.symbols if s.strip()]
     if not symbols or len(symbols)>100: raise HTTPException(400,'Provide 1–100 symbols; use Scan All Markets for the full universe')
+    if V2_ACTIVE_SESSION is not None or SCAN_ALL.get("running") or BACKTEST.get("running"):
+        raise HTTPException(409,"Another scanner/backtest job is active. Wait for it to finish before starting a legacy scan.")
     if any(not s.endswith('USDT') or not s.replace('USDT','').isalnum() for s in symbols): raise HTTPException(400,'Only USDT pairs are supported')
     result=[]
     for sym in symbols: result.extend(scan_one(req.mode,sym,req))
@@ -413,6 +472,8 @@ def api_scan(req:ScanRequest):
 @app.post('/api/backtest/start')
 def start_backtest(payload:dict):
     if BACKTEST['running']: raise HTTPException(409,'A backtest is already running')
+    if V2_ACTIVE_SESSION is not None or SCAN_ALL.get("running"):
+        raise HTTPException(409,"A live scanner is active. Stop or finish it before starting a REST-intensive backtest.")
     days=int(payload.get('days',180)); symbols=','.join(payload.get('symbols',['BTCUSDT','ETHUSDT','SOLUSDT']))
     if days<30 or days>365: raise HTTPException(400,'days must be between 30 and 365')
     BACKTEST.update(running=True,done=False,error=None,log='',started=int(time.time()))
