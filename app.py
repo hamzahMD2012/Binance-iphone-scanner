@@ -400,6 +400,11 @@ def v2_rest_health():
     # Local diagnostics only; never makes a Binance request.
     return intraday_engine.rest_health()
 
+@app.get("/api/v2/rest-diagnostics")
+def v2_rest_diagnostics(limit: int = 50):
+    # Bounded in-memory request audit; contains endpoint paths, not credentials.
+    return intraday_engine.rest_diagnostics(limit=limit)
+
 @app.get("/api/v2/feed-health")
 def v2_feed_health():
     # Local in-memory status only; this endpoint makes no Binance request.
