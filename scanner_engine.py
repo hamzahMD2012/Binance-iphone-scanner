@@ -2,7 +2,7 @@
 from __future__ import annotations
 import threading, time, re, os
 from email.utils import parsedate_to_datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from typing import Any
 import numpy as np
 import pandas as pd
@@ -659,30 +659,55 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 row["open_interest"]=oi_value
                 row["open_interest_notional"]=oi_value*float(row["mark_price"] or row["price"])
         return rows
-    # Bounded workers + shared throttle; progress updates as every pair completes.
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        futures={pool.submit(work,s):s for s in candidates}
-        done=0
-        for future in as_completed(futures):
+    # Bounded rolling work queue + shared throttle. Do not enqueue the entire
+    # exchange universe: keep at most one small batch in memory, stop scheduling
+    # immediately on cancellation or a REST circuit-breaker trip, and let only
+    # the currently in-flight requests finish.
+    worker_count=3
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        symbols_iter=iter(candidates)
+        pending={}
+        def submit_next():
             if cancel_check and cancel_check():
-                for pending in futures: pending.cancel()
-                break
+                return False
             try:
-                results.extend(future.result())
-            except BinanceRestBlocked as exc:
-                # One restriction opens the shared breaker. Cancel queued work immediately;
-                # in-flight workers recheck the breaker before sending another REST request.
-                results.append({"mode":mode,"symbol":futures[future],"error":str(exc)})
-                for pending in futures: pending.cancel()
-                if progress: progress(done,len(candidates),results)
+                symbol=next(symbols_iter)
+            except StopIteration:
+                return False
+            pending[pool.submit(work,symbol)]=symbol
+            return True
+        for _ in range(worker_count):
+            if not submit_next():
                 break
-            except Exception as exc:
-                results.append({"mode":mode,"symbol":futures[future],"error":str(exc)})
-            done+=1
-            if progress: progress(done,len(candidates),results)
+        done=0
+        rest_blocked=False
+        while pending:
             if cancel_check and cancel_check():
-                for pending in futures: pending.cancel()
+                for future in pending:
+                    future.cancel()
                 break
+            completed,_=wait(tuple(pending),return_when=FIRST_COMPLETED)
+            for future in completed:
+                symbol=pending.pop(future)
+                try:
+                    results.extend(future.result())
+                except BinanceRestBlocked as exc:
+                    results.append({"mode":mode,"symbol":symbol,"error":str(exc)})
+                    rest_blocked=True
+                    break
+                except Exception as exc:
+                    results.append({"mode":mode,"symbol":symbol,"error":str(exc)})
+                done+=1
+                if progress:
+                    progress(done,len(candidates),results)
+            if rest_blocked or (cancel_check and cancel_check()):
+                for future in pending:
+                    future.cancel()
+                break
+            # Refill only the slots that have actually completed. This avoids
+            # thousands of queued futures and prevents new work after a stop.
+            while len(pending)<worker_count and submit_next():
+                pass
     results.sort(key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)
     scan_error=next((x["error"] for x in results if x.get("error") and "Binance REST" in x["error"]),None)
     return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"universe_pairs":universe_count,
