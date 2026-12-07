@@ -165,7 +165,9 @@ def rest_health():
                 "reason": REST_BLOCK_REASON, "blocked_at": REST_BLOCKED_AT,
                 "last_endpoint": REST_LAST_ENDPOINT, "last_status": REST_LAST_STATUS,
                 "last_request_at": REST_LAST_REQUEST_AT,
-                "policy": "All Binance REST requests pause after HTTP 403/418/429; cached data and WebSocket feeds remain available."}
+                "policy": "All Binance REST requests pause after HTTP 403/418/429; cached data and WebSocket feeds remain available.",
+                "request_weight_budget_per_minute": TARGET_WEIGHT_PER_MINUTE,
+                "coordination_scope": "Processes sharing this Render instance filesystem; not separate Render services or hosts"}
 
 def _assert_rest_available():
     health = rest_health()
@@ -280,9 +282,10 @@ def rest_diagnostics(limit=50):
     with REQUEST_AUDIT_LOCK:
         metrics = dict(REQUEST_METRICS)
         headers = dict(LAST_WEIGHT_HEADERS)
-    return {"metrics": metrics, "last_weight_headers": headers,
-            "recent_requests": recent, "audit_capacity": 10000,
-            "audit_storage": "shared local JSONL; ephemeral across Render instance replacement"}
+    return {"metrics": metrics, "metrics_scope": "current process only",
+            "last_weight_headers": headers, "recent_requests": recent,
+            "audit_capacity": 10000,
+            "audit_storage": "shared local JSONL across processes on this instance; ephemeral across instance replacement"}
 
 def _request_weight(url: str, params: dict | None = None) -> int:
     """Endpoint-specific conservative IP weights for the public Spot and USD-M APIs."""
