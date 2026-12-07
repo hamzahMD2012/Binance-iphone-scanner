@@ -22,6 +22,7 @@ class ScannerApiGuardrailTests(unittest.TestCase):
         self.assertIsNotNone(app.GLOBAL_ACTIVE_JOB)
         app._release_global_job(token)
         self.assertIsNone(app.GLOBAL_ACTIVE_JOB)
+
     def test_rest_block_is_reported_before_pair_validation(self):
         blocked = {
             "blocked": True,
