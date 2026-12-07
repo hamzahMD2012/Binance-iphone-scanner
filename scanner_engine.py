@@ -390,7 +390,7 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
                         except Exception:
                             detail = (response.text or "")[:300]
 
-                        banned_match = re.search(r"banned\\s+until\\s+(\\d{13})", detail, re.I)
+                        banned_match = re.search(r"banned\s+until\s+(\d{13})", detail, re.I)
                         if response.status_code == 418 and banned_match:
                             wait_seconds = max(1, int(int(banned_match.group(1)) / 1000 - time.time()))
                         else:
