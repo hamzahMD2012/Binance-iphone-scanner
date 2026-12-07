@@ -113,11 +113,11 @@ def _persist_rest_block():
                     saved = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
                 except (OSError, ValueError, TypeError, json.JSONDecodeError):
                     saved = {}
+                if int(saved.get("blocked_until_ms", 0) or 0) > payload["blocked_until_ms"]:
+                    payload.update(saved)
                 for key in ("scheduler_next_request_at_ms", "scheduler_rate_limit_until_ms"):
                     payload[key] = max(int(payload.get(key, 0) or 0),
                                        int(saved.get(key, 0) or 0))
-                if int(saved.get("blocked_until_ms", 0) or 0) > payload["blocked_until_ms"]:
-                    payload.update(saved)
                 temporary = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".tmp")
                 temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
                 os.replace(temporary, REST_STATE_PATH)
@@ -330,8 +330,11 @@ def _request_weight(url: str, params: dict | None = None) -> int:
     if path.endswith("/openInterest"):
         return 1
     if path.endswith("/ticker/price"):
+        if "/api/v3/" in path:
+            return 2 if symbol else 4
         return 1 if symbol else 2
-    return 2
+    # Unknown endpoints fail closed with a deliberately high estimated weight.
+    return 200
 
 
 def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: float = 0):
