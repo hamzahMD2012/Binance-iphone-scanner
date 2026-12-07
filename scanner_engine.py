@@ -56,6 +56,7 @@ REST_STATE_PATH = Path(os.getenv(
     str(Path(__file__).resolve().parent / "data" / "binance_rest_circuit.json")
 ))
 REST_STATE_LOCK_PATH = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".lock")
+REST_SEND_LOCK_PATH = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".send.lock")
 REST_AUDIT_PATH = Path(os.getenv(
     "BINANCE_REST_AUDIT_FILE",
     str(Path(__file__).resolve().parent / "data" / "binance_rest_audit.jsonl")
@@ -112,8 +113,11 @@ def _persist_rest_block():
                     saved = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
                 except (OSError, ValueError, TypeError, json.JSONDecodeError):
                     saved = {}
+                for key in ("scheduler_next_request_at_ms", "scheduler_rate_limit_until_ms"):
+                    payload[key] = max(int(payload.get(key, 0) or 0),
+                                       int(saved.get(key, 0) or 0))
                 if int(saved.get("blocked_until_ms", 0) or 0) > payload["blocked_until_ms"]:
-                    payload = saved
+                    payload.update(saved)
                 temporary = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".tmp")
                 temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
                 os.replace(temporary, REST_STATE_PATH)
@@ -173,6 +177,63 @@ def _assert_rest_available():
             f"All REST requests are paused for {health['retry_in_seconds']} more seconds. "
             f"WebSocket feeds and cached data may still be available."
         )
+
+def _reserve_global_request_slot(interval_seconds: float) -> int:
+    """Reserve the next weighted request slot across processes on this container."""
+    REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    blocked = False
+    scheduled_ms = 0
+    with open(REST_STATE_LOCK_PATH, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            try:
+                state = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                state = {}
+            now_ms = int(time.time() * 1000)
+            blocked = int(state.get("blocked_until_ms", 0) or 0) > now_ms
+            if not blocked:
+                scheduled_ms = max(
+                    now_ms,
+                    int(state.get("scheduler_next_request_at_ms", 0) or 0),
+                    int(state.get("scheduler_rate_limit_until_ms", 0) or 0),
+                )
+                state["scheduler_next_request_at_ms"] = scheduled_ms + max(1, int(interval_seconds * 1000))
+                temporary = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".tmp")
+                temporary.write_text(json.dumps(state, separators=(",", ":")), encoding="utf-8")
+                os.replace(temporary, REST_STATE_PATH)
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    if blocked:
+        _refresh_rest_block_from_disk()
+        _assert_rest_available()
+    delay = scheduled_ms / 1000.0 - time.time()
+    if delay > 0:
+        time.sleep(delay)
+    return scheduled_ms
+
+
+def _persist_scheduler_pause(until_epoch_ms: int):
+    """Persist a response-header cooldown so sibling processes also pause."""
+    try:
+        REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(REST_STATE_LOCK_PATH, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                try:
+                    state = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    state = {}
+                state["scheduler_rate_limit_until_ms"] = max(
+                    int(state.get("scheduler_rate_limit_until_ms", 0) or 0), int(until_epoch_ms))
+                temporary = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".tmp")
+                temporary.write_text(json.dumps(state, separators=(",", ":")), encoding="utf-8")
+                os.replace(temporary, REST_STATE_PATH)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
 
 def _audit_request(endpoint, status, elapsed_ms, weight_headers=None, error=None,
                    request_params=None, estimated_weight=None):
@@ -287,99 +348,95 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
                     REQUEST_METRICS["cache_hits"] += 1
                 return hit[1]
 
-    _assert_rest_available()
     weight = _request_weight(url, params)
     interval = 60.0 * weight / TARGET_WEIGHT_PER_MINUTE
-    while True:
-        _assert_rest_available()
-        with REQUEST_LOCK:
-            now = time.monotonic()
-            scheduled = max(now, NEXT_REQUEST_AT, RATE_LIMIT_UNTIL)
-            NEXT_REQUEST_AT = scheduled + interval
-        delay = scheduled - time.monotonic()
-        if delay > 0:
-            time.sleep(delay)
-        _assert_rest_available()
-        with REQUEST_LOCK:
-            if time.monotonic() >= RATE_LIMIT_UNTIL and time.monotonic() >= scheduled:
-                break
-
     endpoint = url.split("?", 1)[0]
     send_started = time.monotonic()
     blocked_error = None
+    response = None
     try:
-        # Hold the send lock until any 403/418/429 is recorded and persisted.
+        # Both the Python lock and OS lock serialize every REST send across
+        # app workers and the separate backtest process on this Render instance.
         with HTTP_SEND_LOCK:
-            _assert_rest_available()
-            response = SESSION.get(url, params=params, timeout=timeout)
-            elapsed_ms = (time.monotonic() - send_started) * 1000
-            with REQUEST_LOCK:
-                LAST_WEIGHT_HEADERS = {
-                    k: v for k, v in response.headers.items()
-                    if k.lower().startswith("x-mbx-used-weight")
-                }
-                for header, value in LAST_WEIGHT_HEADERS.items():
-                    if header.lower().endswith("1m"):
-                        try:
-                            if int(value) >= 1800:
-                                RATE_LIMIT_UNTIL = max(RATE_LIMIT_UNTIL, time.monotonic() + 60)
-                                NEXT_REQUEST_AT = max(NEXT_REQUEST_AT, RATE_LIMIT_UNTIL)
-                        except (TypeError, ValueError):
-                            pass
-
-            if response.status_code in (403, 418, 429):
-                detail = ""
+            REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with open(REST_SEND_LOCK_PATH, "a+", encoding="utf-8") as send_lock_file:
+                fcntl.flock(send_lock_file.fileno(), fcntl.LOCK_EX)
                 try:
-                    payload = response.json()
-                    detail = str(payload.get("msg") or payload.get("message") or "")
-                except Exception:
-                    detail = (response.text or "")[:300]
+                    _assert_rest_available()
+                    _reserve_global_request_slot(interval)
+                    _assert_rest_available()
+                    response = SESSION.get(url, params=params, timeout=timeout)
+                    elapsed_ms = (time.monotonic() - send_started) * 1000
+                    with REQUEST_LOCK:
+                        LAST_WEIGHT_HEADERS = {
+                            k: v for k, v in response.headers.items()
+                            if k.lower().startswith("x-mbx-used-weight")
+                        }
+                        for header, value in LAST_WEIGHT_HEADERS.items():
+                            if header.lower().endswith("1m"):
+                                try:
+                                    if int(value) >= 1800:
+                                        RATE_LIMIT_UNTIL = max(RATE_LIMIT_UNTIL, time.monotonic() + 60)
+                                        NEXT_REQUEST_AT = max(NEXT_REQUEST_AT, RATE_LIMIT_UNTIL)
+                                        _persist_scheduler_pause(int((time.time() + 60) * 1000))
+                                except (TypeError, ValueError):
+                                    pass
 
-                banned_match = re.search(r"banned\s+until\s+(\d{13})", detail, re.I)
-                if response.status_code == 418 and banned_match:
-                    wait_seconds = max(1, int(int(banned_match.group(1)) / 1000 - time.time()))
-                else:
-                    retry_after = response.headers.get("Retry-After")
-                    wait_seconds = 900 if response.status_code in (403, 418) else 60
-                    if retry_after:
+                    if response.status_code in (403, 418, 429):
+                        detail = ""
                         try:
-                            wait_seconds = max(1, int(float(retry_after)))
-                        except (TypeError, ValueError):
-                            try:
-                                retry_at = parsedate_to_datetime(retry_after).timestamp()
-                                wait_seconds = max(1, int(retry_at - time.time()))
-                            except Exception:
-                                pass
+                            payload = response.json()
+                            detail = str(payload.get("msg") or payload.get("message") or "")
+                        except Exception:
+                            detail = (response.text or "")[:300]
 
-                kind = ("WAF BLOCK (403)" if response.status_code == 403
-                        else "IP BAN (418)" if response.status_code == 418
-                        else "RATE LIMIT (429)")
-                reason = f"Binance {kind}: {detail}".strip()
-                with REST_CIRCUIT_LOCK:
-                    REST_BLOCKED_UNTIL = max(REST_BLOCKED_UNTIL, time.time() + wait_seconds)
-                    REST_BLOCK_STATUS = response.status_code
-                    REST_BLOCK_REASON = reason
-                    REST_BLOCKED_AT = int(time.time() * 1000)
-                    REST_LAST_ENDPOINT = endpoint
-                    REST_LAST_STATUS = response.status_code
-                    REST_LAST_REQUEST_AT = int(time.time() * 1000)
-                    _persist_rest_block()
-                with REQUEST_LOCK:
-                    RATE_LIMIT_UNTIL = max(RATE_LIMIT_UNTIL, time.monotonic() + wait_seconds)
-                    NEXT_REQUEST_AT = max(NEXT_REQUEST_AT, RATE_LIMIT_UNTIL)
-                _audit_request(endpoint, response.status_code, elapsed_ms, LAST_WEIGHT_HEADERS,
-                               response.text[:180] if response.text else None, params, weight)
-                blocked_error = BinanceRestBlocked(
-                    f"{reason}. All scanner REST requests are paused for at least {wait_seconds}s; "
-                    "no automatic retries will be sent."
-                )
-            else:
-                with REST_CIRCUIT_LOCK:
-                    REST_LAST_ENDPOINT = endpoint
-                    REST_LAST_STATUS = response.status_code
-                    REST_LAST_REQUEST_AT = int(time.time() * 1000)
-                _audit_request(endpoint, response.status_code, elapsed_ms, LAST_WEIGHT_HEADERS,
-                               request_params=params, estimated_weight=weight)
+                        banned_match = re.search(r"banned\\s+until\\s+(\\d{13})", detail, re.I)
+                        if response.status_code == 418 and banned_match:
+                            wait_seconds = max(1, int(int(banned_match.group(1)) / 1000 - time.time()))
+                        else:
+                            retry_after = response.headers.get("Retry-After")
+                            wait_seconds = 900 if response.status_code in (403, 418) else 60
+                            if retry_after:
+                                try:
+                                    wait_seconds = max(1, int(float(retry_after)))
+                                except (TypeError, ValueError):
+                                    try:
+                                        retry_at = parsedate_to_datetime(retry_after).timestamp()
+                                        wait_seconds = max(1, int(retry_at - time.time()))
+                                    except Exception:
+                                        pass
+
+                        kind = ("WAF BLOCK (403)" if response.status_code == 403
+                                else "IP BAN (418)" if response.status_code == 418
+                                else "RATE LIMIT (429)")
+                        reason = f"Binance {kind}: {detail}".strip()
+                        with REST_CIRCUIT_LOCK:
+                            REST_BLOCKED_UNTIL = max(REST_BLOCKED_UNTIL, time.time() + wait_seconds)
+                            REST_BLOCK_STATUS = response.status_code
+                            REST_BLOCK_REASON = reason
+                            REST_BLOCKED_AT = int(time.time() * 1000)
+                            REST_LAST_ENDPOINT = endpoint
+                            REST_LAST_STATUS = response.status_code
+                            REST_LAST_REQUEST_AT = int(time.time() * 1000)
+                            _persist_rest_block()
+                        with REQUEST_LOCK:
+                            RATE_LIMIT_UNTIL = max(RATE_LIMIT_UNTIL, time.monotonic() + wait_seconds)
+                            NEXT_REQUEST_AT = max(NEXT_REQUEST_AT, RATE_LIMIT_UNTIL)
+                        _audit_request(endpoint, response.status_code, elapsed_ms, LAST_WEIGHT_HEADERS,
+                                       response.text[:180] if response.text else None, params, weight)
+                        blocked_error = BinanceRestBlocked(
+                            f"{reason}. All scanner REST requests are paused for at least {wait_seconds}s; "
+                            "no automatic retries will be sent."
+                        )
+                    else:
+                        with REST_CIRCUIT_LOCK:
+                            REST_LAST_ENDPOINT = endpoint
+                            REST_LAST_STATUS = response.status_code
+                            REST_LAST_REQUEST_AT = int(time.time() * 1000)
+                        _audit_request(endpoint, response.status_code, elapsed_ms, LAST_WEIGHT_HEADERS,
+                                       request_params=params, estimated_weight=weight)
+                finally:
+                    fcntl.flock(send_lock_file.fileno(), fcntl.LOCK_UN)
     except requests.RequestException as exc:
         _audit_request(endpoint, "NETWORK_ERROR", (time.monotonic() - send_started) * 1000,
                        error=exc, request_params=params, estimated_weight=weight)
