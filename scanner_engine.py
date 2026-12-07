@@ -27,7 +27,7 @@ REQUEST_METRICS = {"sent": 0, "cache_hits": 0, "blocked_before_send": 0, "networ
 NEXT_REQUEST_AT = 0.0
 RATE_LIMIT_UNTIL = 0.0
 LAST_WEIGHT_HEADERS = {}
-TARGET_WEIGHT_PER_MINUTE = 600
+TARGET_WEIGHT_PER_MINUTE = 600  # conservative combined Spot + USD-M budget per Render instance
 HTTP_CACHE: dict[tuple[str,str], tuple[float,Any]] = {}
 HTTP_CACHE_LOCK = threading.Lock()
 HTTP_CACHE_MAX = 6000
@@ -35,8 +35,8 @@ LIVE_CONTEXT = {}
 LIVE_CONTEXT_LOCK = threading.Lock()
 LIVE_LAST_CALC = {}
 
-# Process-wide REST circuit breaker: a Binance restriction must stop BOTH
-# full-market and Bullseye workflows before they can add more IP-level load.
+# Instance-wide REST circuit breaker: all app workers and the backtest child
+# on this Render instance must stop after a Binance restriction.
 REST_BLOCKED_UNTIL = 0.0
 REST_BLOCK_STATUS = None
 REST_BLOCK_REASON = None
