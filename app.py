@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, threading, subprocess, sys, json, time, base64
+import os, threading, subprocess, sys, json, time, base64, fcntl
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional
@@ -151,26 +151,52 @@ except Exception:
 SCAN_ALL = {'running': False, 'done': False, 'error': None, 'progress': 0, 'total': 0, 'mode': None, 'quote_asset': None, 'signals': [], 'started_at': None, 'updated_at': None}
 SCAN_ALL_LOCK = threading.Lock()
 
-# One process-wide job gate shared by every live-scan and backtest entry point.
-# Docker starts a single Uvicorn worker, so this gate covers the deployed app.
+# Instance-local OS file lock shared by Uvicorn workers and child processes
+# on the same Render container/filesystem. It is NOT a distributed lock across
+# separate Render services or hosts; Frankfurt and Singapore remain independent.
 GLOBAL_JOB_LOCK = threading.Lock()
+GLOBAL_JOB_LOCK_PATH = DATA / "scanner_job.lock"
 GLOBAL_ACTIVE_JOB = None
+GLOBAL_JOB_FD = None
 
 def _claim_global_job(kind: str):
-    global GLOBAL_ACTIVE_JOB
+    global GLOBAL_ACTIVE_JOB, GLOBAL_JOB_FD
     with GLOBAL_JOB_LOCK:
         if GLOBAL_ACTIVE_JOB is not None:
             active = GLOBAL_ACTIVE_JOB.get("kind", "another job")
             raise HTTPException(409, f"{active} is already active. Only one scan or backtest may run at a time.")
+        lock_fd = os.open(str(GLOBAL_JOB_LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(lock_fd)
+            raise HTTPException(409, "Another scanner process is already running a scan or backtest.")
         token = f"{kind}:{time.time_ns()}"
+        try:
+            os.ftruncate(lock_fd, 0)
+            os.write(lock_fd, json.dumps({"token": token, "kind": kind,
+                                          "started_at": int(time.time() * 1000)}).encode("utf-8"))
+        except Exception:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+            raise
+        GLOBAL_JOB_FD = lock_fd
         GLOBAL_ACTIVE_JOB = {"token": token, "kind": kind, "started_at": int(time.time() * 1000)}
         return token
 
 def _release_global_job(token: str):
-    global GLOBAL_ACTIVE_JOB
+    global GLOBAL_ACTIVE_JOB, GLOBAL_JOB_FD
     with GLOBAL_JOB_LOCK:
         if GLOBAL_ACTIVE_JOB is not None and GLOBAL_ACTIVE_JOB.get("token") == token:
             GLOBAL_ACTIVE_JOB = None
+            lock_fd = GLOBAL_JOB_FD
+            GLOBAL_JOB_FD = None
+            if lock_fd is not None:
+                try:
+                    os.ftruncate(lock_fd, 0)
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
 
 @app.get('/api/symbols')
 def api_symbols(mode: str = 'Futures', quote_asset: str = 'USDT'):
