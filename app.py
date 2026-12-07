@@ -227,7 +227,12 @@ def _start_all_market_scan_reserved(payload: dict, job_token: str):
         finally:
             with SCAN_ALL_LOCK: SCAN_ALL['running']=False; SCAN_ALL['done']=True; SCAN_ALL['updated_at']=int(time.time()*1000)
             _release_global_job(job_token)
-    threading.Thread(target=worker, name='binance-all-market-scan', daemon=True).start()
+    try:
+        threading.Thread(target=worker, name='binance-all-market-scan', daemon=True).start()
+    except Exception:
+        with SCAN_ALL_LOCK:
+            SCAN_ALL.update(running=False, done=True, error="Could not start scan worker.")
+        raise
     return {'started':True,'mode':mode,'quote_asset':quote,'total':len(symbols),'note':'Background scan with conservative API concurrency.'}
 
 @app.get('/api/scan/all/status')
@@ -374,7 +379,14 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
                     if V2_ACTIVE_SESSION==session: V2_ACTIVE_SESSION=None
                     V2_CANCEL_EVENTS.pop(session,None)
             _release_global_job(job_token)
-    threading.Thread(target=worker,name="binance-"+session,daemon=True).start()
+    try:
+        threading.Thread(target=worker,name="binance-"+session,daemon=True).start()
+    except Exception:
+        with V2_SCAN_LOCK:
+            state.update(running=False, done=True, error="Could not start scan worker.")
+            if V2_ACTIVE_SESSION == session: V2_ACTIVE_SESSION = None
+            V2_CANCEL_EVENTS.pop(session, None)
+        raise
     return {"started":True,"mode":mode,"session":session,"quote_asset":quote,"timeframes":tfs,"strategies":strategies,
             "selected_pairs":len(selected_symbols) if selected_symbols is not None else None,
             "message":"Scanning the selected active pairs." if selected_symbols is not None else "Scanning all active pairs in this market."}
@@ -541,7 +553,11 @@ def _start_backtest_reserved(payload:dict, job_token: str):
         finally:
             BACKTEST['running']=False; BACKTEST['done']=True
             _release_global_job(job_token)
-    threading.Thread(target=worker,daemon=True).start()
+    try:
+        threading.Thread(target=worker,daemon=True).start()
+    except Exception:
+        BACKTEST['running']=False; BACKTEST['done']=True
+        raise
     return {'started':True,'days':days,'symbols':symbols.split(',')}
 @app.get('/api/backtest/status')
 def backtest_status(): return BACKTEST
