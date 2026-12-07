@@ -1,6 +1,6 @@
 """Intraday all-market scanner. Public Binance market data only; never submits orders."""
 from __future__ import annotations
-import threading, time, re, os, json
+import threading, time, re, os, json, fcntl
 from pathlib import Path
 from email.utils import parsedate_to_datetime
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
@@ -55,6 +55,12 @@ REST_STATE_PATH = Path(os.getenv(
     "BINANCE_REST_STATE_FILE",
     str(Path(__file__).resolve().parent / "data" / "binance_rest_circuit.json")
 ))
+REST_STATE_LOCK_PATH = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".lock")
+REST_AUDIT_PATH = Path(os.getenv(
+    "BINANCE_REST_AUDIT_FILE",
+    str(Path(__file__).resolve().parent / "data" / "binance_rest_audit.jsonl")
+))
+REST_AUDIT_LOCK_PATH = REST_AUDIT_PATH.with_suffix(REST_AUDIT_PATH.suffix + ".lock")
 
 def _load_rest_block():
     global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON, REST_BLOCKED_AT
@@ -87,6 +93,7 @@ def _load_rest_block():
         REST_LAST_REQUEST_AT = saved.get("last_request_at_ms", REST_BLOCKED_AT)
 
 def _persist_rest_block():
+    """Atomically persist the longest active block for sibling worker processes."""
     payload = {
         "blocked_until_ms": int(REST_BLOCKED_UNTIL * 1000),
         "status": REST_BLOCK_STATUS,
@@ -98,13 +105,46 @@ def _persist_rest_block():
     }
     try:
         REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        temporary = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".tmp")
-        temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-        os.replace(temporary, REST_STATE_PATH)
+        with open(REST_STATE_LOCK_PATH, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                try:
+                    saved = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    saved = {}
+                if int(saved.get("blocked_until_ms", 0) or 0) > payload["blocked_until_ms"]:
+                    payload = saved
+                temporary = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".tmp")
+                temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+                os.replace(temporary, REST_STATE_PATH)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
     except OSError:
-        # Keep the in-memory circuit breaker active even if the filesystem is
-        # read-only or unavailable. Health diagnostics still expose the block.
         pass
+
+
+def _refresh_rest_block_from_disk():
+    """Refresh process-local state from the shared file used by the backtest child."""
+    try:
+        REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(REST_STATE_LOCK_PATH, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
+            try:
+                saved = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return
+    saved_until = int(saved.get("blocked_until_ms", 0) or 0) / 1000.0
+    with REST_CIRCUIT_LOCK:
+        if saved_until > REST_BLOCKED_UNTIL:
+            globals()["REST_BLOCKED_UNTIL"] = saved_until
+            globals()["REST_BLOCK_STATUS"] = saved.get("status", 418)
+            globals()["REST_BLOCK_REASON"] = str(saved.get("reason") or "Persisted Binance REST restriction")
+            globals()["REST_BLOCKED_AT"] = saved.get("blocked_at_ms")
+            globals()["REST_LAST_ENDPOINT"] = saved.get("last_endpoint")
+            globals()["REST_LAST_STATUS"] = saved.get("last_status", REST_BLOCK_STATUS)
+            globals()["REST_LAST_REQUEST_AT"] = saved.get("last_request_at_ms", REST_BLOCKED_AT)
 
 _load_rest_block()
 
@@ -112,6 +152,7 @@ class BinanceRestBlocked(RuntimeError):
     pass
 
 def rest_health():
+    _refresh_rest_block_from_disk()
     now = time.time()
     with REST_CIRCUIT_LOCK:
         until = REST_BLOCKED_UNTIL
@@ -133,154 +174,226 @@ def _assert_rest_available():
             f"WebSocket feeds and cached data may still be available."
         )
 
-def _audit_request(endpoint, status, elapsed_ms, weight_headers=None, error=None):
+def _audit_request(endpoint, status, elapsed_ms, weight_headers=None, error=None,
+                   request_params=None, estimated_weight=None):
     from urllib.parse import urlparse
     parsed = urlparse(endpoint)
     market = "Futures" if parsed.netloc.startswith("fapi.") else "Spot" if parsed.netloc.startswith("api.") else "Unknown"
+    safe_keys = {"symbol", "symbols", "interval", "limit", "startTime", "endTime", "period", "pair"}
+    safe_params = {k: v for k, v in (request_params or {}).items() if k in safe_keys}
     item = {"at_ms": int(time.time()*1000), "market": market, "endpoint": parsed.path,
+            "params": safe_params, "estimated_weight": estimated_weight,
             "status": status, "elapsed_ms": round(float(elapsed_ms), 1),
             "weight_headers": dict(weight_headers or {}),
             "error": str(error)[:180] if error else None,
-            "thread": threading.current_thread().name}
+            "thread": threading.current_thread().name, "pid": os.getpid()}
     with REQUEST_AUDIT_LOCK:
         REQUEST_AUDIT.append(item)
         REQUEST_METRICS["network_errors" if status == "NETWORK_ERROR" else "sent"] += 1
+    try:
+        REST_AUDIT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(REST_AUDIT_LOCK_PATH, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                with open(REST_AUDIT_PATH, "a", encoding="utf-8") as audit_file:
+                    audit_file.write(json.dumps(item, separators=(",", ":"), default=str) + "\\n")
+                if REST_AUDIT_PATH.stat().st_size > 5 * 1024 * 1024:
+                    lines = REST_AUDIT_PATH.read_text(encoding="utf-8").splitlines()
+                    temporary = REST_AUDIT_PATH.with_suffix(REST_AUDIT_PATH.suffix + ".tmp")
+                    temporary.write_text("\\n".join(lines[-10000:]) + "\\n", encoding="utf-8")
+                    os.replace(temporary, REST_AUDIT_PATH)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
 
 def rest_diagnostics(limit=50):
+    count = max(1, min(int(limit), 250))
+    try:
+        lines = REST_AUDIT_PATH.read_text(encoding="utf-8").splitlines()[-count:]
+        recent = [json.loads(line) for line in lines if line.strip()]
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        with REQUEST_AUDIT_LOCK:
+            recent = list(REQUEST_AUDIT)[-count:]
     with REQUEST_AUDIT_LOCK:
-        return {"metrics": dict(REQUEST_METRICS),
-                "last_weight_headers": dict(LAST_WEIGHT_HEADERS),
-                "recent_requests": list(REQUEST_AUDIT)[-max(1,min(int(limit),250)):],
-                "audit_capacity": REQUEST_AUDIT.maxlen}
+        metrics = dict(REQUEST_METRICS)
+        headers = dict(LAST_WEIGHT_HEADERS)
+    return {"metrics": metrics, "last_weight_headers": headers,
+            "recent_requests": recent, "audit_capacity": 10000,
+            "audit_storage": "shared local JSONL; ephemeral across Render instance replacement"}
 
 def _request_weight(url: str, params: dict | None = None) -> int:
-    """Conservative IP-weight estimates for the public endpoints used here."""
+    """Endpoint-specific conservative IP weights for the public Spot and USD-M APIs."""
     from urllib.parse import urlparse
-    path=urlparse(url).path
-    p=params or {}
-    symbol=bool(p.get("symbol"))
-    if path.endswith("/exchangeInfo"): return 1
+    path = urlparse(url).path
+    p = params or {}
+    symbol = bool(p.get("symbol"))
+    symbols = p.get("symbols")
+    if isinstance(symbols, str):
+        try:
+            symbols = json.loads(symbols)
+        except (TypeError, ValueError):
+            symbols = [symbols] if symbols else []
+    symbol_count = len(symbols) if isinstance(symbols, (list, tuple)) else 0
+
+    if path.endswith("/exchangeInfo"):
+        return 20 if "/api/v3/" in path else 1
     if path.endswith("/ticker/24hr"):
-        if "/api/v3/" in path: return 80 if not p else (40 if len(p.get("symbols", [])) > 20 else 2)
-        return 40 if not symbol else 1
+        if "/api/v3/" in path:
+            if symbol or 0 < symbol_count <= 20:
+                return 2
+            if 20 < symbol_count <= 100:
+                return 40
+            return 80
+        return 1 if symbol else 40
     if path.endswith("/ticker/bookTicker"):
-        if "/api/v3/" in path: return 4 if not p else 2
-        return 5 if not symbol else 2
-    if path.endswith("/premiumIndex"): return 10 if not symbol else 1
-    if path.endswith("/klines"): return 2 if "/api/v3/" in path else 1
-    if path.endswith("/openInterestHist"): return 1
-    if path.endswith("/openInterest"): return 1
-    if path.endswith("/ticker/price"): return 2 if not symbol else 1
+        if "/api/v3/" in path:
+            return 2 if symbol else 4
+        return 2 if symbol else 5
+    if path.endswith("/premiumIndex"):
+        return 1 if symbol else 10
+    if path.endswith("/klines"):
+        if "/api/v3/" in path:
+            return 2
+        limit = int(p.get("limit", 500) or 500)
+        if limit < 100:
+            return 1
+        if limit < 500:
+            return 2
+        if limit <= 1000:
+            return 5
+        return 10
+    if path.endswith("/openInterestHist"):
+        return 1
+    if path.endswith("/openInterest"):
+        return 1
+    if path.endswith("/ticker/price"):
+        return 1 if symbol else 2
     return 2
+
 
 def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: float = 0):
     global NEXT_REQUEST_AT, RATE_LIMIT_UNTIL, LAST_WEIGHT_HEADERS
     global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON
     global REST_BLOCKED_AT, REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
-    key=(url,repr(sorted((params or {}).items())))
-    now=time.monotonic()
-    if cache_ttl>0:
+    key = (url, repr(sorted((params or {}).items())))
+    now = time.monotonic()
+    if cache_ttl > 0:
         with HTTP_CACHE_LOCK:
-            hit=HTTP_CACHE.get(key)
-            if hit and now-hit[0]<cache_ttl:
+            hit = HTTP_CACHE.get(key)
+            if hit and now - hit[0] < cache_ttl:
                 with REQUEST_AUDIT_LOCK:
                     REQUEST_METRICS["cache_hits"] += 1
                 return hit[1]
+
     _assert_rest_available()
-    weight=_request_weight(url,params)
-    interval=60.0*weight/TARGET_WEIGHT_PER_MINUTE
+    weight = _request_weight(url, params)
+    interval = 60.0 * weight / TARGET_WEIGHT_PER_MINUTE
     while True:
         _assert_rest_available()
         with REQUEST_LOCK:
-            now=time.monotonic()
-            scheduled=max(now,NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
-            NEXT_REQUEST_AT=scheduled+interval
-        delay=scheduled-time.monotonic()
-        if delay>0: time.sleep(delay)
+            now = time.monotonic()
+            scheduled = max(now, NEXT_REQUEST_AT, RATE_LIMIT_UNTIL)
+            NEXT_REQUEST_AT = scheduled + interval
+        delay = scheduled - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
         _assert_rest_available()
         with REQUEST_LOCK:
             if time.monotonic() >= RATE_LIMIT_UNTIL and time.monotonic() >= scheduled:
                 break
-    # Recheck immediately before sending: another worker may have tripped the
-    # breaker while this request was waiting in the weighted queue.
-    _assert_rest_available()
-    endpoint=url.split("?",1)[0]
-    send_started=time.monotonic()
+
+    endpoint = url.split("?", 1)[0]
+    send_started = time.monotonic()
+    blocked_error = None
     try:
+        # Hold the send lock until any 403/418/429 is recorded and persisted.
         with HTTP_SEND_LOCK:
             _assert_rest_available()
-            r=SESSION.get(url,params=params,timeout=timeout)
-    except requests.RequestException as exc:
-        _audit_request(endpoint, "NETWORK_ERROR", (time.monotonic()-send_started)*1000, error=exc)
-        raise
-    with REQUEST_LOCK:
-        LAST_WEIGHT_HEADERS={k:v for k,v in r.headers.items() if k.lower().startswith("x-mbx-used-weight")}
-        for hk,hv in LAST_WEIGHT_HEADERS.items():
-            if hk.lower().endswith("1m"):
-                try:
-                    if int(hv) >= 1800:
-                        RATE_LIMIT_UNTIL=max(RATE_LIMIT_UNTIL,time.monotonic()+60)
-                        NEXT_REQUEST_AT=max(NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
-                except (TypeError,ValueError):
-                    pass
-    elapsed_ms=(time.monotonic()-send_started)*1000
-    if r.status_code in (403,418,429):
-        _audit_request(endpoint, r.status_code, elapsed_ms, LAST_WEIGHT_HEADERS, r.text[:180] if r.text else None)
-        detail=""
-        try:
-            payload=r.json()
-            detail=str(payload.get("msg") or payload.get("message") or "")
-        except Exception:
-            detail=(r.text or "")[:300]
+            response = SESSION.get(url, params=params, timeout=timeout)
+            elapsed_ms = (time.monotonic() - send_started) * 1000
+            with REQUEST_LOCK:
+                LAST_WEIGHT_HEADERS = {
+                    k: v for k, v in response.headers.items()
+                    if k.lower().startswith("x-mbx-used-weight")
+                }
+                for header, value in LAST_WEIGHT_HEADERS.items():
+                    if header.lower().endswith("1m"):
+                        try:
+                            if int(value) >= 1800:
+                                RATE_LIMIT_UNTIL = max(RATE_LIMIT_UNTIL, time.monotonic() + 60)
+                                NEXT_REQUEST_AT = max(NEXT_REQUEST_AT, RATE_LIMIT_UNTIL)
+                        except (TypeError, ValueError):
+                            pass
 
-        # Binance 418 bodies may contain "banned until <epoch-ms>".
-        # This absolute timestamp is authoritative; do not mistake it for
-        # a Retry-After duration (which would create a vastly longer lockout).
-        banned_match=re.search(r"banned\s+until\s+(\d{13})", detail, re.I)
-        if banned_match:
-            banned_until_ms=int(banned_match.group(1))
-            wait_seconds=max(1, int(banned_until_ms / 1000 - time.time()))
-        else:
-            retry_after=r.headers.get("Retry-After")
-            wait_seconds=900 if r.status_code==418 else 300
-            if retry_after:
+            if response.status_code in (403, 418, 429):
+                detail = ""
                 try:
-                    wait_seconds=max(1, int(float(retry_after)))
-                except (TypeError,ValueError):
-                    try:
-                        retry_at=parsedate_to_datetime(retry_after).timestamp()
-                        wait_seconds=max(1, int(retry_at-time.time()))
-                    except Exception:
-                        pass
-        kind=("WAF BLOCK (403)" if r.status_code==403 else "IP BAN (418)" if r.status_code==418 else "RATE LIMIT (429)")
-        reason=f"Binance {kind}: {detail}".strip()
-        with REST_CIRCUIT_LOCK:
-            REST_BLOCKED_UNTIL=max(REST_BLOCKED_UNTIL,time.time()+wait_seconds)
-            REST_BLOCK_STATUS=r.status_code
-            REST_BLOCK_REASON=reason
-            REST_BLOCKED_AT=int(time.time()*1000)
-            REST_LAST_ENDPOINT=endpoint
-            REST_LAST_STATUS=r.status_code
-            REST_LAST_REQUEST_AT=int(time.time()*1000)
-            _persist_rest_block()
-        with REQUEST_LOCK:
-            RATE_LIMIT_UNTIL=max(RATE_LIMIT_UNTIL,time.monotonic()+wait_seconds)
-            NEXT_REQUEST_AT=max(NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
-        raise BinanceRestBlocked(
-            f"{reason}. All scanner REST requests are paused for at least {wait_seconds}s; "
-            "no automatic retries will be sent."
-        )
-    with REST_CIRCUIT_LOCK:
-        REST_LAST_ENDPOINT=endpoint
-        REST_LAST_STATUS=r.status_code
-        REST_LAST_REQUEST_AT=int(time.time()*1000)
-    _audit_request(endpoint, r.status_code, elapsed_ms, LAST_WEIGHT_HEADERS)
-    r.raise_for_status()
-    data=r.json()
-    if cache_ttl>0:
+                    payload = response.json()
+                    detail = str(payload.get("msg") or payload.get("message") or "")
+                except Exception:
+                    detail = (response.text or "")[:300]
+
+                banned_match = re.search(r"banned\\s+until\\s+(\\d{13})", detail, re.I)
+                if response.status_code == 418 and banned_match:
+                    wait_seconds = max(1, int(int(banned_match.group(1)) / 1000 - time.time()))
+                else:
+                    retry_after = response.headers.get("Retry-After")
+                    wait_seconds = 900 if response.status_code in (403, 418) else 60
+                    if retry_after:
+                        try:
+                            wait_seconds = max(1, int(float(retry_after)))
+                        except (TypeError, ValueError):
+                            try:
+                                retry_at = parsedate_to_datetime(retry_after).timestamp()
+                                wait_seconds = max(1, int(retry_at - time.time()))
+                            except Exception:
+                                pass
+
+                kind = ("WAF BLOCK (403)" if response.status_code == 403
+                        else "IP BAN (418)" if response.status_code == 418
+                        else "RATE LIMIT (429)")
+                reason = f"Binance {kind}: {detail}".strip()
+                with REST_CIRCUIT_LOCK:
+                    REST_BLOCKED_UNTIL = max(REST_BLOCKED_UNTIL, time.time() + wait_seconds)
+                    REST_BLOCK_STATUS = response.status_code
+                    REST_BLOCK_REASON = reason
+                    REST_BLOCKED_AT = int(time.time() * 1000)
+                    REST_LAST_ENDPOINT = endpoint
+                    REST_LAST_STATUS = response.status_code
+                    REST_LAST_REQUEST_AT = int(time.time() * 1000)
+                    _persist_rest_block()
+                with REQUEST_LOCK:
+                    RATE_LIMIT_UNTIL = max(RATE_LIMIT_UNTIL, time.monotonic() + wait_seconds)
+                    NEXT_REQUEST_AT = max(NEXT_REQUEST_AT, RATE_LIMIT_UNTIL)
+                _audit_request(endpoint, response.status_code, elapsed_ms, LAST_WEIGHT_HEADERS,
+                               response.text[:180] if response.text else None, params, weight)
+                blocked_error = BinanceRestBlocked(
+                    f"{reason}. All scanner REST requests are paused for at least {wait_seconds}s; "
+                    "no automatic retries will be sent."
+                )
+            else:
+                with REST_CIRCUIT_LOCK:
+                    REST_LAST_ENDPOINT = endpoint
+                    REST_LAST_STATUS = response.status_code
+                    REST_LAST_REQUEST_AT = int(time.time() * 1000)
+                _audit_request(endpoint, response.status_code, elapsed_ms, LAST_WEIGHT_HEADERS,
+                               request_params=params, estimated_weight=weight)
+    except requests.RequestException as exc:
+        _audit_request(endpoint, "NETWORK_ERROR", (time.monotonic() - send_started) * 1000,
+                       error=exc, request_params=params, estimated_weight=weight)
+        raise
+
+    if blocked_error is not None:
+        raise blocked_error
+    response.raise_for_status()
+    data = response.json()
+    if cache_ttl > 0:
         with HTTP_CACHE_LOCK:
-            if len(HTTP_CACHE)>HTTP_CACHE_MAX: HTTP_CACHE.clear()
-            HTTP_CACHE[key]=(time.monotonic(),data)
+            if len(HTTP_CACHE) > HTTP_CACHE_MAX:
+                HTTP_CACHE.clear()
+            HTTP_CACHE[key] = (time.monotonic(), data)
     return data
 
 def universe(mode: str, quote: str):
@@ -299,7 +412,6 @@ def universe(mode: str, quote: str):
         pairs = [x["symbol"] for x in data.get("symbols", [])
                  if x.get("status") == "TRADING" and x.get("quoteAsset") == quote
                  and x.get("isSpotTradingAllowed", True)
-                 and (not x.get("permissions") or "SPOT" in x.get("permissions", []))
                  and not any(x.get("baseAsset","").endswith(s) for s in ("UP","DOWN","BULL","BEAR"))]
     else:
         data = get_json(FUT + "/fapi/v1/exchangeInfo", cache_ttl=1800)
