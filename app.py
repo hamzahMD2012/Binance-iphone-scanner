@@ -151,9 +151,33 @@ except Exception:
 SCAN_ALL = {'running': False, 'done': False, 'error': None, 'progress': 0, 'total': 0, 'mode': None, 'quote_asset': None, 'signals': [], 'started_at': None, 'updated_at': None}
 SCAN_ALL_LOCK = threading.Lock()
 
+# One process-wide job gate shared by every live-scan and backtest entry point.
+# Docker starts a single Uvicorn worker, so this gate covers the deployed app.
+GLOBAL_JOB_LOCK = threading.Lock()
+GLOBAL_ACTIVE_JOB = None
+
+def _claim_global_job(kind: str):
+    global GLOBAL_ACTIVE_JOB
+    with GLOBAL_JOB_LOCK:
+        if GLOBAL_ACTIVE_JOB is not None:
+            active = GLOBAL_ACTIVE_JOB.get("kind", "another job")
+            raise HTTPException(409, f"{active} is already active. Only one scan or backtest may run at a time.")
+        token = f"{kind}:{time.time_ns()}"
+        GLOBAL_ACTIVE_JOB = {"token": token, "kind": kind, "started_at": int(time.time() * 1000)}
+        return token
+
+def _release_global_job(token: str):
+    global GLOBAL_ACTIVE_JOB
+    with GLOBAL_JOB_LOCK:
+        if GLOBAL_ACTIVE_JOB is not None and GLOBAL_ACTIVE_JOB.get("token") == token:
+            GLOBAL_ACTIVE_JOB = None
+
 @app.get('/api/symbols')
 def api_symbols(mode: str = 'Futures', quote_asset: str = 'USDT'):
     if discover_symbols is None: raise HTTPException(503, 'Dynamic symbol discovery unavailable')
+    health = intraday_engine.rest_health()
+    if health['blocked']:
+        raise HTTPException(503, f"Binance REST paused (HTTP {health['status']}); retry in {health['retry_in_seconds']}s.")
     try:
         items = discover_symbols(mode, quote_asset)
         return {'mode': mode, 'quote_asset': quote_asset.upper(), 'count': len(items), 'symbols': [x['symbol'] for x in items]}
@@ -162,7 +186,18 @@ def api_symbols(mode: str = 'Futures', quote_asset: str = 'USDT'):
 
 @app.post('/api/scan/all/start')
 def start_all_market_scan(payload: dict):
+    token = _claim_global_job('legacy-all-market-scan')
+    try:
+        return _start_all_market_scan_reserved(payload, token)
+    except Exception:
+        _release_global_job(token)
+        raise
+
+def _start_all_market_scan_reserved(payload: dict, job_token: str):
     if discover_symbols is None: raise HTTPException(503, 'Dynamic symbol discovery unavailable')
+    health = intraday_engine.rest_health()
+    if health['blocked']:
+        raise HTTPException(503, f"Binance REST paused (HTTP {health['status']}); retry in {health['retry_in_seconds']}s.")
     mode = str(payload.get('mode', 'Futures')).title(); quote = str(payload.get('quote_asset', 'USDT')).upper()
     if mode not in ('Spot', 'Futures'): raise HTTPException(400, 'Invalid market mode')
     if mode == 'Futures' and quote != 'USDT': raise HTTPException(400, 'This build scans USDT-M perpetual Futures; choose USDT')
@@ -178,7 +213,7 @@ def start_all_market_scan(payload: dict):
     def worker():
         collected=[]
         try:
-            with ThreadPoolExecutor(max_workers=3) as pool:
+            with ThreadPoolExecutor(max_workers=1) as pool:
                 futures={pool.submit(scan_one, mode, sym, req): sym for sym in symbols}
                 for future in as_completed(futures):
                     try: collected.extend(future.result())
@@ -191,6 +226,7 @@ def start_all_market_scan(payload: dict):
             with SCAN_ALL_LOCK: SCAN_ALL['error']=str(exc)
         finally:
             with SCAN_ALL_LOCK: SCAN_ALL['running']=False; SCAN_ALL['done']=True; SCAN_ALL['updated_at']=int(time.time()*1000)
+            _release_global_job(job_token)
     threading.Thread(target=worker, name='binance-all-market-scan', daemon=True).start()
     return {'started':True,'mode':mode,'quote_asset':quote,'total':len(symbols),'note':'Background scan with conservative API concurrency.'}
 
@@ -254,6 +290,14 @@ def v2_universe(mode: str = "Spot", quote_asset: str = "USDT"):
         raise HTTPException(502,f"Binance symbol discovery failed: {e}")
 @app.post("/api/v2/scan/start")
 def v2_scan_start(payload: dict):
+    token = _claim_global_job('v2-market-scan')
+    try:
+        return _v2_scan_start_reserved(payload, token)
+    except Exception:
+        _release_global_job(token)
+        raise
+
+def _v2_scan_start_reserved(payload: dict, job_token: str):
     mode=str(payload.get("mode","Spot")).title(); quote=str(payload.get("quote_asset","USDT")).upper()
     session=str(payload.get("session") or ("full-"+mode.lower()))
     expected="Futures" if session.endswith("futures") else "Spot"
@@ -292,27 +336,12 @@ def v2_scan_start(payload: dict):
     now_ms=int(time.time()*1000)
     scan_token=str(now_ms)+"-"+str(time.time_ns())
     with V2_SCAN_LOCK:
-        # Recover abandoned scans before checking the global one-scan lock.
-        # A scan is stale after 15 minutes without progress, or 45 minutes total.
+        # Never release a live job merely because progress is delayed. Its
+        # worker must finish and release the shared job gate before another job starts.
         if V2_ACTIVE_SESSION is not None:
-            active=V2_SCAN_SESSIONS.get(V2_ACTIVE_SESSION)
-            if active and active.get("running"):
-                last=active.get("last_progress_at") or active.get("started_at") or now_ms
-                started=active.get("started_at") or now_ms
-                if now_ms-last>15*60*1000 or now_ms-started>45*60*1000:
-                    active.update(running=False,done=True,error="Scan timed out or stopped reporting progress. Start a new scan.",finished_at=now_ms)
-                    V2_ACTIVE_SESSION=None
-            else:
-                V2_ACTIVE_SESSION=None
-        if V2_ACTIVE_SESSION is not None:
-            raise HTTPException(409,f"Another market scan is active ({V2_ACTIVE_SESSION}). Wait for it to finish or for its timeout recovery.")
+            raise HTTPException(409,f"Another market scan is active ({V2_ACTIVE_SESSION}). Wait for it to finish.")
         if state["running"]:
-            last=state.get("last_progress_at") or state.get("started_at") or now_ms
-            started=state.get("started_at") or now_ms
-            if now_ms-last>15*60*1000 or now_ms-started>45*60*1000:
-                state.update(running=False,done=True,error="Previous scan timed out or stopped reporting progress. Start a fresh scan.",finished_at=now_ms)
-            else:
-                raise HTTPException(409,f"{session} scan is already running")
+            raise HTTPException(409,f"{session} scan is already running")
         state.update(running=True,done=False,error=None,progress=0,total=0,mode=mode,session=session,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,selected_symbols=selected_symbols,started_at=now_ms,last_progress_at=now_ms,scan_token=scan_token,finished_at=None,stop_requested=False)
         V2_CANCEL_EVENTS[session]=threading.Event()
         cancel_event=V2_CANCEL_EVENTS[session]
@@ -344,6 +373,7 @@ def v2_scan_start(payload: dict):
                     if stopped: state["error"]="Stopped by user. Partial results are preserved."
                     if V2_ACTIVE_SESSION==session: V2_ACTIVE_SESSION=None
                     V2_CANCEL_EVENTS.pop(session,None)
+            _release_global_job(job_token)
     threading.Thread(target=worker,name="binance-"+session,daemon=True).start()
     return {"started":True,"mode":mode,"session":session,"quote_asset":quote,"timeframes":tfs,"strategies":strategies,
             "selected_pairs":len(selected_symbols) if selected_symbols is not None else None,
@@ -459,9 +489,19 @@ def v2_live_signals(mode: str = "Spot"):
 
 @app.post('/api/scan')
 def api_scan(req:ScanRequest):
+    token = _claim_global_job('legacy-single-scan')
+    try:
+        return _api_scan_reserved(req)
+    finally:
+        _release_global_job(token)
+
+def _api_scan_reserved(req:ScanRequest):
     if req.mode not in ('Spot','Futures'): raise HTTPException(400,'mode must be Spot or Futures')
     symbols=[s.strip().upper() for s in req.symbols if s.strip()]
     if not symbols or len(symbols)>100: raise HTTPException(400,'Provide 1–100 symbols; use Scan All Markets for the full universe')
+    health = intraday_engine.rest_health()
+    if health['blocked']:
+        raise HTTPException(503, f"Binance REST paused (HTTP {health['status']}); retry in {health['retry_in_seconds']}s.")
     if V2_ACTIVE_SESSION is not None or SCAN_ALL.get("running") or BACKTEST.get("running"):
         raise HTTPException(409,"Another scanner/backtest job is active. Wait for it to finish before starting a legacy scan.")
     if any(not s.endswith('USDT') or not s.replace('USDT','').isalnum() for s in symbols): raise HTTPException(400,'Only USDT pairs are supported')
@@ -471,6 +511,17 @@ def api_scan(req:ScanRequest):
 
 @app.post('/api/backtest/start')
 def start_backtest(payload:dict):
+    token = _claim_global_job('historical-backtest')
+    try:
+        return _start_backtest_reserved(payload, token)
+    except Exception:
+        _release_global_job(token)
+        raise
+
+def _start_backtest_reserved(payload:dict, job_token: str):
+    health = intraday_engine.rest_health()
+    if health['blocked']:
+        raise HTTPException(503, f"Binance REST paused (HTTP {health['status']}); retry in {health['retry_in_seconds']}s.")
     if BACKTEST['running']: raise HTTPException(409,'A backtest is already running')
     if V2_ACTIVE_SESSION is not None or SCAN_ALL.get("running"):
         raise HTTPException(409,"A live scanner is active. Stop or finish it before starting a REST-intensive backtest.")
@@ -487,7 +538,9 @@ def start_backtest(payload:dict):
             code=p.wait()
             if code: BACKTEST['error']=f'Backtest exited with code {code}'
         except Exception as e: BACKTEST['error']=str(e)
-        BACKTEST['running']=False; BACKTEST['done']=True
+        finally:
+            BACKTEST['running']=False; BACKTEST['done']=True
+            _release_global_job(job_token)
     threading.Thread(target=worker,daemon=True).start()
     return {'started':True,'days':days,'symbols':symbols.split(',')}
 @app.get('/api/backtest/status')
