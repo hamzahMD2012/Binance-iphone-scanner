@@ -196,11 +196,11 @@ def _audit_request(endpoint, status, elapsed_ms, weight_headers=None, error=None
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
                 with open(REST_AUDIT_PATH, "a", encoding="utf-8") as audit_file:
-                    audit_file.write(json.dumps(item, separators=(",", ":"), default=str) + "\\n")
+                    audit_file.write(json.dumps(item, separators=(",", ":"), default=str) + "\n")
                 if REST_AUDIT_PATH.stat().st_size > 5 * 1024 * 1024:
                     lines = REST_AUDIT_PATH.read_text(encoding="utf-8").splitlines()
                     temporary = REST_AUDIT_PATH.with_suffix(REST_AUDIT_PATH.suffix + ".tmp")
-                    temporary.write_text("\\n".join(lines[-10000:]) + "\\n", encoding="utf-8")
+                    temporary.write_text("\n".join(lines[-10000:]) + "\n", encoding="utf-8")
                     os.replace(temporary, REST_AUDIT_PATH)
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
@@ -335,7 +335,7 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
                 except Exception:
                     detail = (response.text or "")[:300]
 
-                banned_match = re.search(r"banned\\s+until\\s+(\\d{13})", detail, re.I)
+                banned_match = re.search(r"banned\s+until\s+(\d{13})", detail, re.I)
                 if response.status_code == 418 and banned_match:
                     wait_seconds = max(1, int(int(banned_match.group(1)) / 1000 - time.time()))
                 else:
