@@ -1,4 +1,5 @@
 import json
+import multiprocessing
 import tempfile
 import time
 import unittest
@@ -21,6 +22,10 @@ class FakeResponse:
     def raise_for_status(self):
         if self.status_code >= 400:
             raise RuntimeError(f"HTTP {self.status_code}")
+
+
+def _reserve_slot_in_child(queue):
+    queue.put(engine._reserve_global_request_slot(0.2))
 
 
 class RestSchedulerGuardrailTests(unittest.TestCase):
@@ -91,6 +96,18 @@ class RestSchedulerGuardrailTests(unittest.TestCase):
         self.assertEqual(engine._request_weight(url, {"symbols": ["BTCUSDT"] * 20}), 2)
         self.assertEqual(engine._request_weight(url, {"symbols": ["BTCUSDT"] * 21}), 40)
         self.assertEqual(engine._request_weight(url, {"symbols": ["BTCUSDT"] * 101}), 80)
+
+    def test_weighted_scheduler_serializes_two_processes(self):
+        context = multiprocessing.get_context("fork")
+        queue = context.Queue()
+        workers = [context.Process(target=_reserve_slot_in_child, args=(queue,)) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        slots = [queue.get(timeout=4) for _ in workers]
+        for worker in workers:
+            worker.join(timeout=4)
+            self.assertEqual(worker.exitcode, 0)
+        self.assertGreaterEqual(abs(slots[0] - slots[1]), 200)
 
     def test_weighted_slots_are_reserved_in_shared_state(self):
         with patch.object(engine.time, "time", return_value=1000.0), \
