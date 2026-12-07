@@ -109,6 +109,13 @@ class RestSchedulerGuardrailTests(unittest.TestCase):
             self.assertEqual(worker.exitcode, 0)
         self.assertGreaterEqual(abs(slots[0] - slots[1]), 200)
 
+    def test_corrupt_shared_state_fails_closed_without_http(self):
+        engine.REST_STATE_PATH.write_text("{invalid", encoding="utf-8")
+        with patch.object(engine.SESSION, "get") as mocked_get:
+            with self.assertRaisesRegex(RuntimeError, "refusing to send REST"):
+                engine.get_json("https://fapi.binance.com/fapi/v1/time")
+        mocked_get.assert_not_called()
+
     def test_weighted_slots_are_reserved_in_shared_state(self):
         with patch.object(engine.time, "time", return_value=1000.0), \
              patch.object(engine.time, "sleep", return_value=None):
