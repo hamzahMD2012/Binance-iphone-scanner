@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Optional
 import numpy as np
 import pandas as pd
-import requests
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -15,7 +14,6 @@ ROOT=Path(__file__).resolve().parent
 STATIC=ROOT/'static'
 DATA=ROOT/'data'; DATA.mkdir(exist_ok=True)
 FUT='https://fapi.binance.com'; SPOT='https://api.binance.com'
-S=requests.Session(); S.headers['User-Agent']='ReadOnly-Binance-Mobile-Scanner/1.1'
 app=FastAPI(title='Binance Read-only Scanner', version='1.1.0')
 app.mount('/static',StaticFiles(directory=STATIC),name='static')
 BACKTEST={'running':False,'done':False,'error':None,'log':'','started':None}
