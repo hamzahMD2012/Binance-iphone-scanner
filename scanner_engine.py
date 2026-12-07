@@ -189,9 +189,18 @@ def _reserve_global_request_slot(interval_seconds: float) -> int:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
             try:
-                state = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                raw_state = REST_STATE_PATH.read_text(encoding="utf-8")
+            except FileNotFoundError:
                 state = {}
+            else:
+                try:
+                    state = json.loads(raw_state)
+                    if not isinstance(state, dict):
+                        raise ValueError("REST state must be a JSON object")
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    raise RuntimeError(
+                        "Binance REST state is unreadable; refusing to send REST requests"
+                    ) from exc
             now_ms = int(time.time() * 1000)
             blocked = int(state.get("blocked_until_ms", 0) or 0) > now_ms
             if not blocked:
