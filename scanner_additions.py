@@ -38,9 +38,9 @@ def discover_symbols(mode: str = "Futures", quote_asset: str = "USDT"):
                 continue
             if x.get("isSpotTradingAllowed") is False:
                 continue
-            perms = x.get("permissions")
-            if perms is not None and "SPOT" not in perms:
-                continue
+            # Binance's legacy permissions field may be empty/deprecated.
+            # isSpotTradingAllowed is the explicit Spot eligibility flag and
+            # matches the main scanner universe filter.
             base = x.get("baseAsset", "")
             if any(base.endswith(s) for s in ("UP", "DOWN", "BULL", "BEAR")):
                 continue
