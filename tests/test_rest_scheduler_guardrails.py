@@ -79,6 +79,9 @@ class RestSchedulerGuardrailTests(unittest.TestCase):
         self.assertEqual(engine._request_weight(spot, {"limit": 1000}), 2)
         self.assertEqual(engine._request_weight("https://api.binance.com/api/v3/exchangeInfo"), 20)
         self.assertEqual(engine._request_weight("https://fapi.binance.com/fapi/v1/exchangeInfo"), 1)
+        self.assertEqual(engine._request_weight("https://api.binance.com/api/v3/ticker/price"), 4)
+        self.assertEqual(engine._request_weight("https://api.binance.com/api/v3/ticker/price", {"symbol": "BTCUSDT"}), 2)
+        self.assertEqual(engine._request_weight("https://fapi.binance.com/fapi/v1/unclassified"), 200)
 
     def test_spot_24hr_ticker_weights_include_symbol_count_tiers(self):
         url = "https://api.binance.com/api/v3/ticker/24hr"
@@ -87,6 +90,16 @@ class RestSchedulerGuardrailTests(unittest.TestCase):
         self.assertEqual(engine._request_weight(url, {"symbols": ["BTCUSDT"] * 20}), 2)
         self.assertEqual(engine._request_weight(url, {"symbols": ["BTCUSDT"] * 21}), 40)
         self.assertEqual(engine._request_weight(url, {"symbols": ["BTCUSDT"] * 101}), 80)
+
+    def test_weighted_slots_are_reserved_in_shared_state(self):
+        with patch.object(engine.time, "time", return_value=1000.0), \
+             patch.object(engine.time, "sleep", return_value=None):
+            first = engine._reserve_global_request_slot(0.1)
+            second = engine._reserve_global_request_slot(0.1)
+        self.assertEqual(first, 1_000_000)
+        self.assertEqual(second, 1_000_100)
+        saved = json.loads(engine.REST_STATE_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(saved["scheduler_next_request_at_ms"], 1_000_200)
 
     def test_418_is_persisted_and_visible_to_a_fresh_process_state(self):
         response = FakeResponse(
