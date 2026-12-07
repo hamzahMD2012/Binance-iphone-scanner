@@ -6,6 +6,22 @@ import app
 
 
 class ScannerApiGuardrailTests(unittest.TestCase):
+    def test_global_job_gate_rejects_a_second_job(self):
+        token = app._claim_global_job("test-scan")
+        try:
+            with self.assertRaises(HTTPException) as raised:
+                app._claim_global_job("test-backtest")
+            self.assertEqual(raised.exception.status_code, 409)
+            self.assertIn("Only one scan or backtest", str(raised.exception.detail))
+        finally:
+            app._release_global_job(token)
+
+    def test_global_job_gate_only_releases_its_own_token(self):
+        token = app._claim_global_job("test-scan")
+        app._release_global_job("not-the-owner")
+        self.assertIsNotNone(app.GLOBAL_ACTIVE_JOB)
+        app._release_global_job(token)
+        self.assertIsNone(app.GLOBAL_ACTIVE_JOB)
     def test_rest_block_is_reported_before_pair_validation(self):
         blocked = {
             "blocked": True,
