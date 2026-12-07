@@ -79,6 +79,7 @@ class RestSchedulerGuardrailTests(unittest.TestCase):
         self.assertEqual(engine._request_weight(spot, {"limit": 1000}), 2)
         self.assertEqual(engine._request_weight("https://api.binance.com/api/v3/exchangeInfo"), 20)
         self.assertEqual(engine._request_weight("https://fapi.binance.com/fapi/v1/exchangeInfo"), 1)
+        self.assertEqual(engine._request_weight("https://api.binance.com/api/v3/time"), 1)
         self.assertEqual(engine._request_weight("https://api.binance.com/api/v3/ticker/price"), 4)
         self.assertEqual(engine._request_weight("https://api.binance.com/api/v3/ticker/price", {"symbol": "BTCUSDT"}), 2)
         self.assertEqual(engine._request_weight("https://fapi.binance.com/fapi/v1/unclassified"), 200)
