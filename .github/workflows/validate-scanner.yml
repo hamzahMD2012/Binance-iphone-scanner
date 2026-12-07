@@ -1,7 +1,7 @@
 name: Validate scanner
 on:
   push:
-    branches: [main]
+    branches: [main, fix/scanner-status-recovery-and-docs]
   pull_request:
   workflow_dispatch:
 jobs:
@@ -15,7 +15,7 @@ jobs:
       - name: Install runtime dependencies
         run: python -m pip install fastapi uvicorn pandas numpy requests pydantic websocket-client
       - name: Compile backend modules
-        run: python -m py_compile app.py scanner_engine.py scanner_additions.py market_streams.py candle_streams.py
+        run: python -m py_compile app.py scanner_engine.py scanner_additions.py market_streams.py candle_streams.py backtest_180d.py
       - name: Import application
         run: python -c "import app, scanner_engine; print('scanner imports OK')"
       - name: Run scoring unit tests
