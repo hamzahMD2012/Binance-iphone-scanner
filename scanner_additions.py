@@ -2,13 +2,10 @@
 from __future__ import annotations
 import threading, time
 from typing import Any
-import requests
 import scanner_engine
 
 SPOT = "https://api.binance.com"
 FUTURES = "https://fapi.binance.com"
-SESSION = requests.Session()
-SESSION.headers["User-Agent"] = "ReadOnly-Binance-Mobile-Scanner/1.1"
 CACHE: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
 LOCK = threading.Lock()
 CACHE_SECONDS = 300
