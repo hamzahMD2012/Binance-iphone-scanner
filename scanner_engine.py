@@ -752,7 +752,8 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     # exchange universe: keep at most one small batch in memory, stop scheduling
     # immediately on cancellation or a REST circuit-breaker trip, and let only
     # the currently in-flight requests finish.
-    worker_count=3
+    # Process one symbol at a time; the shared IP-weight scheduler remains the final guard.
+    worker_count=1
     with ThreadPoolExecutor(max_workers=worker_count) as pool:
         symbols_iter=iter(candidates)
         pending={}
