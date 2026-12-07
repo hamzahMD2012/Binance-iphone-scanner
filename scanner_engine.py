@@ -300,6 +300,8 @@ def _request_weight(url: str, params: dict | None = None) -> int:
 
     if path.endswith("/exchangeInfo"):
         return 20 if "/api/v3/" in path else 1
+    if path.endswith("/time") or path.endswith("/ping"):
+        return 1
     if path.endswith("/ticker/24hr"):
         if "/api/v3/" in path:
             if symbol or 0 < symbol_count <= 20:
