@@ -305,8 +305,9 @@ def v2_universe(mode: str = "Spot", quote_asset: str = "USDT"):
                 "retry_in_seconds":health["retry_in_seconds"],"status":health["status"],
                 "scan_available":False,"live_feeds_may_continue":True})
         pairs=intraday_engine.universe(mode,quote_asset)
+        verified=intraday_engine.rest_health().get("recovery_verified",False)
         return {"mode":mode,"quote_asset":quote_asset.upper(),"count":len(pairs),"symbols":pairs,
-                "stale":False,"scan_available":True}
+                "stale":False,"scan_available":bool(verified),"recovery_verified":bool(verified)}
     except HTTPException:
         raise
     except ValueError as e:
@@ -341,6 +342,8 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
     rest_state=intraday_engine.rest_health()
     if rest_state["blocked"]:
         raise HTTPException(503, f"Binance REST temporarily paused (HTTP {rest_state['status']}); retry in {rest_state['retry_in_seconds']}s. WebSocket/live cached data remain available.")
+    if not rest_state.get("recovery_verified", False):
+        raise HTTPException(503, "Binance REST recovery is not verified. Load the active pair list once to perform a single low-weight exchangeInfo check before starting scans.")
     if BACKTEST.get("running") or SCAN_ALL.get("running"):
         raise HTTPException(409,"Another REST-intensive scanner/backtest job is active. Wait for it to finish before starting a scan.")
     if not tfs or any(x not in intraday_engine.TIMEFRAMES for x in tfs): raise HTTPException(400,"Choose supported candle timeframes.")
