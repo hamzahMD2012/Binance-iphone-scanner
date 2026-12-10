@@ -1047,7 +1047,8 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
             "candle_streams":candle_health.get("streams",0),
             "order_book_coverage_symbols":len(books),
             "funding_coverage_symbols":len(premiums),
-            "data_limitations":"Spot spread unavailable unless a per-symbol book stream is added; Futures spread/funding are WebSocket sourced; OI history is not fetched",
+            "data_limitations":"Spot spread unavailable; Futures spread/funding are WebSocket sourced; OI history is not fetched; candle signals require 55 fresh candles",
+            "rest_requests":0,
             "open_interest_data":"not fetched during full-market scans; OI playbooks have no live OI confirmation" if oi_requested else "not requested",
             "generated_at":int(time.time()*1000)}
 
