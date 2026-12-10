@@ -363,8 +363,11 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
                                  market_data_source=result.get("market_data_source"),
                                  candle_coverage_symbols=result.get("candle_coverage_symbols",0),
                                  candle_streams=result.get("candle_streams",0),
+                                 order_book_coverage_symbols=result.get("order_book_coverage_symbols",0),
+                                 funding_coverage_symbols=result.get("funding_coverage_symbols",0),
+                                 data_limitations=result.get("data_limitations"),
                                  open_interest_data=result.get("open_interest_data"),
-                                 rest_per_pair_requests=0)
+                                 rest_requests=0)
         except Exception as e:
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token: state["error"]=str(e)
@@ -387,7 +390,7 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
         raise
     return {"started":True,"mode":mode,"session":session,"quote_asset":quote,"timeframes":tfs,"strategies":strategies,
             "selected_pairs":len(selected_symbols) if selected_symbols is not None else None,
-            "message":"WebSocket-first scan. Per-pair REST candle/OI requests are disabled; pairs without fresh streamed candle history will be skipped."}
+            "message":"REST-free WebSocket scan. Pairs without 55 fresh streamed candles for the required timeframes are skipped; Futures OI history is unavailable."}
 @app.post("/api/v2/scan/stop")
 def v2_scan_stop(payload: dict):
     session=str(payload.get("session",""))
