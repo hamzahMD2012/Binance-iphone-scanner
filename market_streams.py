@@ -81,6 +81,8 @@ def _run(mode: str) -> None:
                             cache[symbol] = {
                                 "symbol": symbol,
                                 "price": price,
+                                "open_price": item.get("o"),
+                                "price_change_percent": item.get("P"),
                                 "quote_volume_24h": item.get("q"),
                                 "event_time": item.get("E"),
                                 "received_at": now,
