@@ -24,7 +24,7 @@ class ScanRequest(BaseModel):
     min_score:int=70
     capital:float=1000
     risk_pct:float=.5
-    leverage:int=3
+    leverage:int=1
     quote_asset:str='USDT'
 
 def fetch_json(url,params=None,timeout=12):
@@ -233,7 +233,7 @@ def _start_all_market_scan_reserved(payload: dict, job_token: str):
     with SCAN_ALL_LOCK:
         if SCAN_ALL['running']: raise HTTPException(409, 'An all-market scan is already running')
         SCAN_ALL.update(running=True, done=False, error=None, progress=0, total=len(symbols), mode=mode, quote_asset=quote, signals=[], started_at=int(time.time()*1000), updated_at=int(time.time()*1000))
-    req = ScanRequest(mode=mode, symbols=['BTCUSDT'], min_score=int(payload.get('min_score',70)), capital=float(payload.get('capital',1000)), risk_pct=float(payload.get('risk_pct',.5)), leverage=int(payload.get('leverage',3)))
+    req = ScanRequest(mode=mode, symbols=['BTCUSDT'], min_score=int(payload.get('min_score',70)), capital=float(payload.get('capital',1000)), risk_pct=float(payload.get('risk_pct',.5)), leverage=int(payload.get('leverage',1)))
     def worker():
         collected=[]
         try:
@@ -359,7 +359,7 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
         if invalid:
             raise HTTPException(400,"Inactive or unsupported pair(s): "+", ".join(invalid[:10]))
     min_score=max(0,min(100,int(payload.get("min_score",65)))); capital=max(1.0,float(payload.get("capital",1000)))
-    risk_pct=max(.05,min(2.0,float(payload.get("risk_pct",.5)))); leverage=max(1,min(50,int(payload.get("leverage",3))))
+    risk_pct=max(.05,min(2.0,float(payload.get("risk_pct",.5)))); leverage=max(1,min(50,int(payload.get("leverage",1))))
     global V2_ACTIVE_SESSION
     state=_v2_state(session)
     now_ms=int(time.time()*1000)
@@ -628,7 +628,7 @@ def monitor_loop():
     while True:
         try:
             for mode in ('Futures','Spot'):
-                req=ScanRequest(mode=mode,symbols=['BTCUSDT','ETHUSDT','SOLUSDT'],min_score=70,capital=1000,risk_pct=.5,leverage=3)
+                req=ScanRequest(mode=mode,symbols=['BTCUSDT','ETHUSDT','SOLUSDT'],min_score=70,capital=1000,risk_pct=.5,leverage=1)
                 for symbol in req.symbols:
                     for sig in scan_one(mode,symbol,req):
                         if sig.get('qualified'):
