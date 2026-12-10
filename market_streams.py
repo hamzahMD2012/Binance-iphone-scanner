@@ -193,6 +193,9 @@ def _run_futures_public_book() -> None:
         def on_open(ws):
             nonlocal backoff, timer
             backoff = 5
+            with _LOCK:
+                FEEDS["Futures"]["book_connected"] = True
+                FEEDS["Futures"]["book_error"] = None
             timer = threading.Timer(ROTATE_AFTER_SECONDS, ws.close)
             timer.daemon = True
             timer.start()
