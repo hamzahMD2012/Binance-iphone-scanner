@@ -1,6 +1,8 @@
 import unittest
 import threading
 import time
+import tempfile
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch, Mock
 
@@ -9,13 +11,29 @@ import scanner_engine
 
 class RestControllerTests(unittest.TestCase):
     def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        self.paths = {
+            "REST_STATE_PATH": scanner_engine.REST_STATE_PATH,
+            "REST_STATE_LOCK_PATH": scanner_engine.REST_STATE_LOCK_PATH,
+            "REST_SEND_LOCK_PATH": scanner_engine.REST_SEND_LOCK_PATH,
+            "REST_AUDIT_PATH": scanner_engine.REST_AUDIT_PATH,
+            "REST_AUDIT_LOCK_PATH": scanner_engine.REST_AUDIT_LOCK_PATH,
+        }
+        scanner_engine.REST_STATE_PATH = root / "rest-state.json"
+        scanner_engine.REST_STATE_LOCK_PATH = root / "rest-state.lock"
+        scanner_engine.REST_SEND_LOCK_PATH = root / "rest-send.lock"
+        scanner_engine.REST_AUDIT_PATH = root / "rest-audit.jsonl"
+        scanner_engine.REST_AUDIT_LOCK_PATH = root / "rest-audit.lock"
         self.original = (
             scanner_engine.REST_BLOCKED_UNTIL,
+            scanner_engine.REST_RECOVERY_VERIFIED,
             scanner_engine.REST_BLOCK_STATUS,
             scanner_engine.REST_BLOCK_REASON,
         )
         with scanner_engine.REST_CIRCUIT_LOCK:
             scanner_engine.REST_BLOCKED_UNTIL = 0
+            scanner_engine.REST_RECOVERY_VERIFIED = False
             scanner_engine.REST_BLOCK_STATUS = None
             scanner_engine.REST_BLOCK_REASON = None
         with scanner_engine.REQUEST_LOCK:
@@ -29,8 +47,12 @@ class RestControllerTests(unittest.TestCase):
     def tearDown(self):
         with scanner_engine.REST_CIRCUIT_LOCK:
             (scanner_engine.REST_BLOCKED_UNTIL,
+             scanner_engine.REST_RECOVERY_VERIFIED,
              scanner_engine.REST_BLOCK_STATUS,
              scanner_engine.REST_BLOCK_REASON) = self.original
+        for key, value in self.paths.items():
+            setattr(scanner_engine, key, value)
+        self.temp.cleanup()
 
     def test_successful_request_is_audited(self):
         response = Mock(status_code=200, headers={"X-MBX-USED-WEIGHT-1M": "12"})
@@ -44,6 +66,7 @@ class RestControllerTests(unittest.TestCase):
         self.assertEqual(diagnostics["metrics"]["sent"], 1)
         self.assertEqual(diagnostics["recent_requests"][-1]["status"], 200)
         self.assertEqual(diagnostics["recent_requests"][-1]["market"], "Spot")
+        self.assertTrue(scanner_engine.rest_health()["recovery_verified"])
 
     def test_open_circuit_prevents_http_send(self):
         with scanner_engine.REST_CIRCUIT_LOCK:
