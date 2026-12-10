@@ -15,6 +15,7 @@ class RestCircuitPersistenceTests(unittest.TestCase):
             with patch.object(scanner_engine, "REST_STATE_PATH", state_path):
                 with scanner_engine.REST_CIRCUIT_LOCK:
                     scanner_engine.REST_BLOCKED_UNTIL = future_ms / 1000
+                    scanner_engine.REST_RECOVERY_VERIFIED = False
                     scanner_engine.REST_BLOCK_STATUS = 418
                     scanner_engine.REST_BLOCK_REASON = "test ban"
                     scanner_engine.REST_BLOCKED_AT = 123456
@@ -28,6 +29,7 @@ class RestCircuitPersistenceTests(unittest.TestCase):
 
                 with scanner_engine.REST_CIRCUIT_LOCK:
                     scanner_engine.REST_BLOCKED_UNTIL = 0
+                    scanner_engine.REST_RECOVERY_VERIFIED = True
                     scanner_engine.REST_BLOCK_STATUS = None
                     scanner_engine.REST_BLOCK_REASON = None
                     scanner_engine.REST_BLOCKED_AT = None
@@ -53,10 +55,12 @@ class RestCircuitPersistenceTests(unittest.TestCase):
             with patch.object(scanner_engine, "REST_STATE_PATH", state_path):
                 with scanner_engine.REST_CIRCUIT_LOCK:
                     scanner_engine.REST_BLOCKED_UNTIL = 0
+                    scanner_engine.REST_RECOVERY_VERIFIED = True
                     scanner_engine.REST_BLOCK_STATUS = None
                     scanner_engine.REST_BLOCK_REASON = None
                     scanner_engine._load_rest_block()
                 self.assertFalse(scanner_engine.rest_health()["blocked"])
+                self.assertFalse(scanner_engine.rest_health()["recovery_verified"])
 
 
 if __name__ == "__main__":
