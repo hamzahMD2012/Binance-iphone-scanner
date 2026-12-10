@@ -60,6 +60,63 @@ def snapshot(mode: str) -> dict:
         return result
 
 
+def _merge_payload(mode: str, message: str) -> None:
+    """Merge one raw or combined WebSocket payload into local public-market caches."""
+    try:
+        payload = json.loads(message)
+        if isinstance(payload, dict) and ("result" in payload or payload.get("id") is not None and "data" not in payload):
+            return
+        data = payload.get("data", payload) if isinstance(payload, dict) else payload
+        items = data if isinstance(data, list) else [data] if isinstance(data, dict) else []
+        if not items:
+            return
+        now = int(time.time() * 1000)
+        with _LOCK:
+            cache = _PRICE_MAP[mode]
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                symbol = str(item.get("s") or "").upper()
+                event = item.get("e")
+                if not symbol:
+                    continue
+                if event in ("24hrTicker", "24hrMiniTicker") or ("c" in item and "o" in item and "q" in item):
+                    price = item.get("c")
+                    if price:
+                        cache[symbol] = {
+                            "symbol": symbol,
+                            "price": price,
+                            "open_price": item.get("o"),
+                            "price_change_percent": item.get("P"),
+                            "quote_volume_24h": item.get("q"),
+                            "event_time": item.get("E"),
+                            "received_at": now,
+                        }
+                elif event == "markPriceUpdate" or ("r" in item and "p" in item and "i" in item):
+                    _PREMIUM_MAP[mode][symbol] = {
+                        "symbol": symbol,
+                        "lastFundingRate": item.get("r"),
+                        "markPrice": item.get("p"),
+                        "indexPrice": item.get("i"),
+                        "nextFundingTime": item.get("T"),
+                        "received_at": now,
+                    }
+                elif "b" in item and "a" in item and ("u" in item or event == "bookTicker"):
+                    _BOOK_MAP[mode][symbol] = {
+                        "symbol": symbol,
+                        "bidPrice": item.get("b"),
+                        "bidQty": item.get("B"),
+                        "askPrice": item.get("a"),
+                        "askQty": item.get("A"),
+                        "received_at": now,
+                    }
+            if cache:
+                FEEDS[mode].update(connected=True, updated_at=now, symbols=len(cache), error=None)
+    except Exception as exc:
+        with _LOCK:
+            FEEDS[mode]["error"] = "Market stream parse error: " + str(exc)[:180]
+
+
 def _run(mode: str) -> None:
     if websocket is None:
         with _LOCK:
@@ -90,64 +147,7 @@ def _run(mode: str) -> None:
             rotate_timer.start()
 
         def on_message(_ws, message):
-            try:
-                payload = json.loads(message)
-                if isinstance(payload, dict) and ("result" in payload or payload.get("id") is not None and "data" not in payload):
-                    return
-                data = payload.get("data", payload) if isinstance(payload, dict) else payload
-                items = data if isinstance(data, list) else [data] if isinstance(data, dict) else []
-                if not items:
-                    return
-                now = int(time.time() * 1000)
-                with _LOCK:
-                    cache = _PRICE_MAP[mode]
-                    for item in items:
-                        if not isinstance(item, dict):
-                            continue
-                        symbol = str(item.get("s") or "").upper()
-                        event = item.get("e")
-                        if not symbol:
-                            continue
-                        if event in ("24hrTicker", "24hrMiniTicker") or ("c" in item and "o" in item and "q" in item):
-                            price = item.get("c")
-                            if price:
-                                cache[symbol] = {
-                                    "symbol": symbol,
-                                    "price": price,
-                                    "open_price": item.get("o"),
-                                    "price_change_percent": item.get("P"),
-                                    "quote_volume_24h": item.get("q"),
-                                    "event_time": item.get("E"),
-                                    "received_at": now,
-                                }
-                        elif event == "markPriceUpdate" or ("r" in item and "p" in item and "i" in item):
-                            _PREMIUM_MAP[mode][symbol] = {
-                                "symbol": symbol,
-                                "lastFundingRate": item.get("r"),
-                                "markPrice": item.get("p"),
-                                "indexPrice": item.get("i"),
-                                "nextFundingTime": item.get("T"),
-                                "received_at": now,
-                            }
-                        elif "b" in item and "a" in item and ("u" in item or event == "bookTicker"):
-                            _BOOK_MAP[mode][symbol] = {
-                                "symbol": symbol,
-                                "bidPrice": item.get("b"),
-                                "bidQty": item.get("B"),
-                                "askPrice": item.get("a"),
-                                "askQty": item.get("A"),
-                                "received_at": now,
-                            }
-                    if cache:
-                        FEEDS[mode].update(
-                            connected=True,
-                            updated_at=now,
-                            symbols=len(cache),
-                            error=None,
-                        )
-            except Exception as exc:
-                with _LOCK:
-                    FEEDS[mode]["error"] = "Market stream parse error: " + str(exc)[:180]
+            _merge_payload(mode, message)
 
         def on_error(_ws, error):
             with _LOCK:
