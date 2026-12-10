@@ -391,7 +391,12 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
             result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress,cancel_check=cancel_event.is_set,selected_symbols=selected_symbols)
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token:
-                    state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],error=result.get("error"),generated_at=result["generated_at"],last_progress_at=int(time.time()*1000))
+                    state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],error=result.get("error"),generated_at=result["generated_at"],last_progress_at=int(time.time()*1000),
+                                 market_data_source=result.get("market_data_source"),
+                                 candle_coverage_symbols=result.get("candle_coverage_symbols",0),
+                                 candle_streams=result.get("candle_streams",0),
+                                 open_interest_data=result.get("open_interest_data"),
+                                 rest_per_pair_requests=0)
         except Exception as e:
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token: state["error"]=str(e)
@@ -414,7 +419,7 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
         raise
     return {"started":True,"mode":mode,"session":session,"quote_asset":quote,"timeframes":tfs,"strategies":strategies,
             "selected_pairs":len(selected_symbols) if selected_symbols is not None else None,
-            "message":"Scanning the selected active pairs." if selected_symbols is not None else "Scanning all active pairs in this market."}
+            "message":"WebSocket-first scan. Per-pair REST candle/OI requests are disabled; pairs without fresh streamed candle history will be skipped."}
 @app.post("/api/v2/scan/stop")
 def v2_scan_stop(payload: dict):
     session=str(payload.get("session",""))
