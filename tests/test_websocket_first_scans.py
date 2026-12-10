@@ -6,7 +6,7 @@ import scanner_engine as engine
 
 
 class WebsocketFirstScanTests(unittest.TestCase):
-    def test_snapshot_uses_websocket_tickers_and_one_bulk_book_request(self):
+    def test_snapshot_uses_websocket_tickers_books_and_funding_without_rest(self):
         import market_streams
         feed = {
             "connected": True,
@@ -18,28 +18,45 @@ class WebsocketFirstScanTests(unittest.TestCase):
                 "price_change_percent": None,
                 "quote_volume_24h": "1000000",
             }],
+            "books": {"BTCUSDT": {"bidPrice": "49999", "askPrice": "50001"}},
+            "premiums": {"BTCUSDT": {"lastFundingRate": "0.0001", "markPrice": "50010", "indexPrice": "50000"}},
         }
         with patch.object(market_streams, "snapshot", return_value=feed), \
-             patch.object(engine, "get_json", return_value=[
-                 {"symbol": "BTCUSDT", "bidPrice": "49999", "askPrice": "50001"}
-             ]) as rest:
-            ticks, books, premiums = engine.snapshot("Spot")
+             patch.object(engine, "get_json") as rest:
+            ticks, books, premiums = engine.snapshot("Futures")
 
         self.assertEqual(set(ticks), {"BTCUSDT"})
         self.assertAlmostEqual(float(ticks["BTCUSDT"]["priceChangePercent"]), (50000 / 49000 - 1) * 100)
         self.assertIn("BTCUSDT", books)
-        self.assertEqual(premiums, {})
-        rest.assert_called_once()
-        self.assertTrue(rest.call_args.args[0].endswith("/api/v3/ticker/bookTicker"))
-        self.assertEqual(rest.call_args.kwargs["cache_ttl"], 60)
+        self.assertEqual(premiums["BTCUSDT"]["lastFundingRate"], "0.0001")
+        rest.assert_not_called()
 
     def test_snapshot_fails_closed_when_websocket_feed_is_stale(self):
         import market_streams
         feed = {"connected": False, "updated_at": None, "prices": []}
         with patch.object(market_streams, "snapshot", return_value=feed), \
              patch.object(engine, "get_json") as rest:
-            with self.assertRaisesRegex(RuntimeError, "refusing REST ticker fallback"):
+            with self.assertRaisesRegex(RuntimeError, "refusing all REST fallback"):
                 engine.snapshot("Spot")
+        rest.assert_not_called()
+
+    def test_universe_uses_live_websocket_tickers_without_rest(self):
+        import market_streams
+        now = int(time.time() * 1000)
+        feed = {
+            "connected": True,
+            "updated_at": now,
+            "prices": [
+                {"symbol": "BTCUSDT", "received_at": now},
+                {"symbol": "ETHUSDC", "received_at": now},
+                {"symbol": "BTCBULLUSDT", "received_at": now},
+                {"symbol": "BTCUSDT_260627", "received_at": now},
+            ],
+        }
+        with patch.object(market_streams, "snapshot", return_value=feed), \
+             patch.object(engine, "get_json") as rest:
+            pairs = engine.universe("Spot", "USDT")
+        self.assertEqual(pairs, ["BTCUSDT"])
         rest.assert_not_called()
 
     def test_full_market_scan_does_not_issue_per_symbol_rest_or_oi_requests(self):
@@ -63,7 +80,7 @@ class WebsocketFirstScanTests(unittest.TestCase):
         rest.assert_not_called()
         self.assertFalse(pair_scan.call_args.kwargs["allow_rest"])
         self.assertIn("no live OI confirmation", result["open_interest_data"])
-        self.assertIn("no per-symbol REST fallback", result["market_data_source"])
+        self.assertIn("zero REST requests during scans", result["market_data_source"])
 
 
 if __name__ == "__main__":
