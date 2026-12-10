@@ -1059,7 +1059,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         candle_health = {}
     oi_requested = mode == "Futures" and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal"))
     if not candidates and not scan_error:
-        scan_error="No selected pairs currently have 55 fresh WebSocket candles for every selected timeframe. Keep the feed connected and allow candle history to warm up; no REST backfill was attempted."
+        scan_error="No selected pairs currently have 55 fresh WebSocket candles on any selected timeframe. Each timeframe becomes eligible independently as its history warms; no REST backfill was attempted."
     return {"mode":mode,"quote_asset":quote,"total_pairs":len(candidates),"universe_pairs":universe_count,
             "selected_pairs":len(pairs),"processed":done,"signals":results,"error":scan_error,
             "market_data_source":"public WebSocket tickers + WebSocket klines + Futures book/mark streams; zero REST requests during scans",
