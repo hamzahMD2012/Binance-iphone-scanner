@@ -38,6 +38,7 @@ LIVE_LAST_CALC = {}
 # Instance-wide REST circuit breaker: all app workers and the backtest child
 # on this Render instance must stop after a Binance restriction.
 REST_BLOCKED_UNTIL = 0.0
+REST_RECOVERY_VERIFIED = False
 REST_BLOCK_STATUS = None
 REST_BLOCK_REASON = None
 REST_BLOCKED_AT = None
@@ -64,28 +65,42 @@ REST_AUDIT_PATH = Path(os.getenv(
 REST_AUDIT_LOCK_PATH = REST_AUDIT_PATH.with_suffix(REST_AUDIT_PATH.suffix + ".lock")
 
 def _load_rest_block():
-    global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON, REST_BLOCKED_AT
+    global REST_BLOCKED_UNTIL, REST_RECOVERY_VERIFIED
+    global REST_BLOCK_STATUS, REST_BLOCK_REASON, REST_BLOCKED_AT
     global REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
     now_ms = int(time.time() * 1000)
     candidates = []
+    saved_state = None
     try:
         env_ms = int(os.getenv("BINANCE_REST_BLOCKED_UNTIL_MS", "0") or 0)
         if env_ms > now_ms:
             candidates.append({"blocked_until_ms": env_ms, "status": 418,
-                               "reason": "Operator-supplied Binance REST ban expiry"})
+                               "reason": "Operator-supplied Binance REST ban expiry",
+                               "recovery_verified": False})
     except (TypeError, ValueError):
         pass
     try:
         if REST_STATE_PATH.exists():
-            saved = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
-            if int(saved.get("blocked_until_ms", 0)) > now_ms:
-                candidates.append(saved)
+            saved_state = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
+            if not isinstance(saved_state, dict):
+                raise ValueError("REST state must be a JSON object")
+            REST_RECOVERY_VERIFIED = bool(saved_state.get("recovery_verified", False))
+            REST_BLOCK_STATUS = saved_state.get("status")
+            REST_BLOCK_REASON = saved_state.get("reason")
+            REST_BLOCKED_AT = saved_state.get("blocked_at_ms")
+            REST_LAST_ENDPOINT = saved_state.get("last_endpoint")
+            REST_LAST_STATUS = saved_state.get("last_status")
+            REST_LAST_REQUEST_AT = saved_state.get("last_request_at_ms")
+            REST_BLOCKED_UNTIL = int(saved_state.get("blocked_until_ms", 0) or 0) / 1000.0
+            if REST_BLOCKED_UNTIL * 1000 > now_ms:
+                candidates.append(saved_state)
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         # A corrupt/missing local state file must never prevent app startup.
         pass
     if candidates:
         saved = max(candidates, key=lambda x: int(x.get("blocked_until_ms", 0)))
         REST_BLOCKED_UNTIL = int(saved["blocked_until_ms"]) / 1000.0
+        REST_RECOVERY_VERIFIED = bool(saved.get("recovery_verified", False))
         REST_BLOCK_STATUS = saved.get("status", 418)
         REST_BLOCK_REASON = str(saved.get("reason") or "Persisted Binance REST restriction")
         REST_BLOCKED_AT = saved.get("blocked_at_ms") or now_ms
@@ -103,6 +118,7 @@ def _persist_rest_block():
         "last_endpoint": REST_LAST_ENDPOINT,
         "last_status": REST_LAST_STATUS,
         "last_request_at_ms": REST_LAST_REQUEST_AT,
+        "recovery_verified": bool(REST_RECOVERY_VERIFIED),
     }
     try:
         REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -149,6 +165,12 @@ def _refresh_rest_block_from_disk():
             globals()["REST_LAST_ENDPOINT"] = saved.get("last_endpoint")
             globals()["REST_LAST_STATUS"] = saved.get("last_status", REST_BLOCK_STATUS)
             globals()["REST_LAST_REQUEST_AT"] = saved.get("last_request_at_ms", REST_BLOCKED_AT)
+        if "recovery_verified" in saved:
+            globals()["REST_RECOVERY_VERIFIED"] = bool(saved.get("recovery_verified"))
+        if int(saved.get("last_request_at_ms", 0) or 0) >= int(REST_LAST_REQUEST_AT or 0):
+            globals()["REST_LAST_ENDPOINT"] = saved.get("last_endpoint")
+            globals()["REST_LAST_STATUS"] = saved.get("last_status")
+            globals()["REST_LAST_REQUEST_AT"] = saved.get("last_request_at_ms")
 
 _load_rest_block()
 
@@ -160,12 +182,15 @@ def rest_health():
     now = time.time()
     with REST_CIRCUIT_LOCK:
         until = REST_BLOCKED_UNTIL
-        return {"blocked": now < until, "blocked_until": int(until * 1000) if until else None,
+        blocked = now < until
+        return {"blocked": blocked, "blocked_until": int(until * 1000) if until else None,
                 "retry_in_seconds": max(0, int(until - now)), "status": REST_BLOCK_STATUS,
                 "reason": REST_BLOCK_REASON, "blocked_at": REST_BLOCKED_AT,
                 "last_endpoint": REST_LAST_ENDPOINT, "last_status": REST_LAST_STATUS,
                 "last_request_at": REST_LAST_REQUEST_AT,
-                "policy": "All Binance REST requests pause after HTTP 403/418/429; cached data and WebSocket feeds remain available.",
+                "recovery_verified": bool(REST_RECOVERY_VERIFIED),
+                "scan_available": (not blocked) and bool(REST_RECOVERY_VERIFIED),
+                "policy": "All Binance REST requests pause after HTTP 403/418/429; after a restriction, a successful low-weight REST request is required before scans resume.",
                 "request_weight_budget_per_minute": TARGET_WEIGHT_PER_MINUTE,
                 "coordination_scope": "Processes sharing this Render instance filesystem; not separate Render services or hosts"}
 
@@ -353,7 +378,7 @@ def _request_weight(url: str, params: dict | None = None) -> int:
 
 def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: float = 0):
     global NEXT_REQUEST_AT, RATE_LIMIT_UNTIL, LAST_WEIGHT_HEADERS
-    global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON
+    global REST_BLOCKED_UNTIL, REST_RECOVERY_VERIFIED, REST_BLOCK_STATUS, REST_BLOCK_REASON
     global REST_BLOCKED_AT, REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
     key = (url, repr(sorted((params or {}).items())))
     now = time.monotonic()
@@ -429,6 +454,7 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
                         reason = f"Binance {kind}: {detail}".strip()
                         with REST_CIRCUIT_LOCK:
                             REST_BLOCKED_UNTIL = max(REST_BLOCKED_UNTIL, time.time() + wait_seconds)
+                            REST_RECOVERY_VERIFIED = False
                             REST_BLOCK_STATUS = response.status_code
                             REST_BLOCK_REASON = reason
                             REST_BLOCKED_AT = int(time.time() * 1000)
@@ -462,6 +488,10 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
     if blocked_error is not None:
         raise blocked_error
     response.raise_for_status()
+    if response.status_code < 400:
+        with REST_CIRCUIT_LOCK:
+            REST_RECOVERY_VERIFIED = True
+            _persist_rest_block()
     data = response.json()
     if cache_ttl > 0:
         with HTTP_CACHE_LOCK:
