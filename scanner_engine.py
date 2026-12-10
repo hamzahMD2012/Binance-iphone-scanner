@@ -963,9 +963,24 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     try:
         import candle_streams
         priorities={s:float(ticks[s].get("quoteVolume",0) or 0) for s in candidates}
-        candle_streams.subscribe_universe(mode,candidates,timeframes,priorities)
+        # scan_pair optionally uses 1h/4h context even when those frames are
+        # not selected; subscribe them opportunistically within the same cap.
+        stream_timeframes=list(dict.fromkeys(list(timeframes)+["1h","4h"]))
+        candle_streams.subscribe_universe(mode,candidates,stream_timeframes,priorities)
+        # Only submit pairs with a warmed, fresh history for every selected TF.
+        # No REST backfill is attempted when a symbol/timeframe is cold.
+        ready_candidates=[]
+        for symbol in candidates:
+            if all(
+                (rows := candle_streams.get_rows(mode,symbol,tf)) is not None
+                and len(rows) >= 55
+                and candle_streams.is_fresh(mode,symbol,tf)
+                for tf in timeframes
+            ):
+                ready_candidates.append(symbol)
+        candidates=ready_candidates
     except Exception:
-        pass
+        candidates=[]
     results=[]
     def work(sym):
         if cancel_check and cancel_check(): return []
@@ -1040,9 +1055,12 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     except Exception:
         candle_health = {}
     oi_requested = mode == "Futures" and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal"))
-    return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"universe_pairs":universe_count,
+    if not candidates and not scan_error:
+        scan_error="No selected pairs currently have 55 fresh WebSocket candles for every selected timeframe. Keep the feed connected and allow candle history to warm up; no REST backfill was attempted."
+    return {"mode":mode,"quote_asset":quote,"total_pairs":len(candidates),"universe_pairs":universe_count,
             "selected_pairs":len(pairs),"processed":done,"signals":results,"error":scan_error,
             "market_data_source":"public WebSocket tickers + WebSocket klines + Futures book/mark streams; zero REST requests during scans",
+            "candle_ready_symbols":len(candidates),
             "candle_coverage_symbols":candle_health.get("coverage_symbols",0),
             "candle_streams":candle_health.get("streams",0),
             "order_book_coverage_symbols":len(books),
