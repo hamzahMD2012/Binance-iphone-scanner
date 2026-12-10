@@ -971,7 +971,10 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         # No REST backfill is attempted when a symbol/timeframe is cold.
         ready_candidates=[]
         for symbol in candidates:
-            if all(
+            # Each selected timeframe becomes eligible independently as its
+            # own 55-candle history warms; a cold 4h frame must not suppress
+            # valid 1m/5m signals from the same symbol.
+            if any(
                 (rows := candle_streams.get_rows(mode,symbol,tf)) is not None
                 and len(rows) >= 55
                 and candle_streams.is_fresh(mode,symbol,tf)
