@@ -81,7 +81,7 @@ def _run(mode: str) -> None:
                 # and all-symbol mark/funding streams. No REST ticker fan-out.
                 ws.send(json.dumps({
                     "method": "SUBSCRIBE",
-                    "params": ["!ticker@arr", "!bookTicker", "!markPrice@arr@1s"],
+                    "params": ["!ticker@arr", "!markPrice@arr@1s"],
                     "id": 1,
                 }))
             # Binance connections are valid for 24h. Rotate proactively at 23h.
@@ -181,6 +181,71 @@ def _run(mode: str) -> None:
         backoff = min(backoff * 2, 300)
 
 
+
+def _run_futures_public_book() -> None:
+    """Separate Futures /public connection for the all-market book ticker stream."""
+    if websocket is None:
+        return
+    backoff = 5
+    url = "wss://fstream.binance.com/public/ws/!bookTicker"
+    while True:
+        timer = None
+        def on_open(ws):
+            nonlocal backoff, timer
+            backoff = 5
+            timer = threading.Timer(ROTATE_AFTER_SECONDS, ws.close)
+            timer.daemon = True
+            timer.start()
+
+        def on_message(_ws, message):
+            try:
+                payload = json.loads(message)
+                data = payload.get("data", payload) if isinstance(payload, dict) else payload
+                items = data if isinstance(data, list) else [data] if isinstance(data, dict) else []
+                now = int(time.time() * 1000)
+                with _LOCK:
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        symbol = str(item.get("s") or "").upper()
+                        if symbol and "b" in item and "a" in item:
+                            _BOOK_MAP["Futures"][symbol] = {
+                                "symbol": symbol,
+                                "bidPrice": item.get("b"),
+                                "bidQty": item.get("B"),
+                                "askPrice": item.get("a"),
+                                "askQty": item.get("A"),
+                                "received_at": now,
+                            }
+            except Exception as exc:
+                with _LOCK:
+                    FEEDS["Futures"]["book_error"] = str(exc)[:180]
+
+        def on_error(_ws, error):
+            with _LOCK:
+                FEEDS["Futures"]["book_connected"] = False
+                FEEDS["Futures"]["book_error"] = str(error)[:180]
+
+        def on_close(_ws, _code, _message):
+            if timer is not None:
+                timer.cancel()
+            with _LOCK:
+                FEEDS["Futures"]["book_connected"] = False
+
+        try:
+            app = websocket.WebSocketApp(url, on_open=on_open, on_message=on_message,
+                                         on_error=on_error, on_close=on_close)
+            with _LOCK:
+                FEEDS["Futures"]["book_connected"] = False
+            app.run_forever(ping_interval=0, ping_timeout=None, reconnect=0)
+        except Exception as exc:
+            with _LOCK:
+                FEEDS["Futures"]["book_connected"] = False
+                FEEDS["Futures"]["book_error"] = str(exc)[:180]
+        delay = min(backoff, 300) * random.uniform(0.8, 1.2)
+        time.sleep(delay)
+        backoff = min(backoff * 2, 300)
+
 def start() -> None:
     global _STARTED
     with _LOCK:
@@ -201,3 +266,12 @@ def start() -> None:
         )
         thread.start()
         THREADS.append(thread)
+    # USD-M book tickers are routed to /public, unlike ticker and mark-price
+    # streams which belong on /market.
+    book_thread = threading.Thread(
+        target=_run_futures_public_book,
+        name="binance-futures-book-ws",
+        daemon=True,
+    )
+    book_thread.start()
+    THREADS.append(book_thread)
