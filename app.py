@@ -391,7 +391,7 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
         raise
     return {"started":True,"mode":mode,"session":session,"quote_asset":quote,"timeframes":tfs,"strategies":strategies,
             "selected_pairs":len(selected_symbols) if selected_symbols is not None else None,
-            "message":"REST-free WebSocket scan. Pairs without 55 fresh streamed candles for the required timeframes are skipped; Futures OI history is unavailable."}
+            "message":"REST-free WebSocket scan. Each selected timeframe becomes eligible independently after 55 fresh streamed candles; Futures OI history is unavailable."}
 @app.post("/api/v2/scan/stop")
 def v2_scan_stop(payload: dict):
     session=str(payload.get("session",""))
