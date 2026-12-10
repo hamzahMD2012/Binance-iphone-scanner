@@ -522,6 +522,7 @@ def _api_scan_reserved(req:ScanRequest):
 
 @app.post('/api/backtest/start')
 def start_backtest(payload:dict):
+    raise HTTPException(503, "Historical backtesting is temporarily disabled on the shared Render egress path. The current 180-day downloader uses Binance REST klines and could trigger another IP ban. A bulk historical archive data source must be implemented before re-enabling it.")
     token = _claim_global_job('historical-backtest')
     try:
         return _start_backtest_reserved(payload, token)
