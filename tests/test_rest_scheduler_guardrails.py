@@ -72,6 +72,10 @@ class RestSchedulerGuardrailTests(unittest.TestCase):
             setattr(engine, key, value)
         self.tmp.cleanup()
 
+    def test_rest_budget_is_conservative_for_shared_egress(self):
+        self.assertEqual(engine.TARGET_WEIGHT_PER_MINUTE, 60)
+        self.assertEqual(engine.WEIGHT_HEADER_PAUSE_AT, 300)
+
     def test_endpoint_weights_match_documented_tiers(self):
         futures = "https://fapi.binance.com/fapi/v1/klines"
         spot = "https://api.binance.com/api/v3/klines"
