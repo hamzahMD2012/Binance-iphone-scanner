@@ -27,7 +27,7 @@ REQUEST_METRICS = {"sent": 0, "cache_hits": 0, "blocked_before_send": 0, "networ
 NEXT_REQUEST_AT = 0.0
 RATE_LIMIT_UNTIL = 0.0
 LAST_WEIGHT_HEADERS = {}
-TARGET_WEIGHT_PER_MINUTE = 600  # conservative combined Spot + USD-M budget per Render instance
+TARGET_WEIGHT_PER_MINUTE = 90  # hard conservative budget for this service; not a substitute for cross-service IP coordination
 HTTP_CACHE: dict[tuple[str,str], tuple[float,Any]] = {}
 HTTP_CACHE_LOCK = threading.Lock()
 HTTP_CACHE_MAX = 6000
@@ -497,20 +497,46 @@ def universe(mode: str, quote: str):
     return pairs
 
 def snapshot(mode: str):
-    base = FUT if mode == "Futures" else SPOT
-    path = "/fapi/v1" if mode == "Futures" else "/api/v3"
-    tick = get_json(base + path + "/ticker/24hr", cache_ttl=15)
-    book = get_json(base + path + "/ticker/bookTicker", cache_ttl=15)
-    ticks = {x["symbol"]: x for x in tick}
+    """Build one market snapshot from the all-market WebSocket; REST is bulk-only."""
+    import market_streams
+    feed = market_streams.snapshot(mode)
+    updated = feed.get("updated_at")
+    age_ms = int(time.time() * 1000) - int(updated or 0)
+    if not feed.get("connected") or not updated or age_ms > 15_000:
+        raise RuntimeError(
+            f"{mode} all-market WebSocket feed is unavailable or stale; refusing REST ticker fallback "
+            "to protect the Binance IP request budget."
+        )
+    ticks = {}
+    for item in feed.get("prices", []):
+        symbol = str(item.get("symbol") or "").upper()
+        price = item.get("price")
+        if not symbol or not price:
+            continue
+        try:
+            last = float(price)
+            opened = float(item.get("open_price") or 0)
+            change = float(item.get("price_change_percent")) if item.get("price_change_percent") is not None else (
+                (last / opened - 1.0) * 100.0 if opened > 0 else 0.0
+            )
+            ticks[symbol] = {
+                "symbol": symbol,
+                "lastPrice": str(last),
+                "priceChangePercent": str(change),
+                "quoteVolume": str(float(item.get("quote_volume_24h") or 0)),
+            }
+        except (TypeError, ValueError, ZeroDivisionError):
+            continue
+    if not ticks:
+        raise RuntimeError(f"{mode} WebSocket feed has no usable ticker data.")
+
+    # One cached all-market book snapshot per market; never request bookTicker per pair.
+    base, path = (FUT, "/fapi/v1") if mode == "Futures" else (SPOT, "/api/v3")
+    book = get_json(base + path + "/ticker/bookTicker", cache_ttl=60)
     books = {x["symbol"]: x for x in book}
     premiums = {}
     if mode == "Futures":
-        try:
-            premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex", cache_ttl=15)}
-        except BinanceRestBlocked:
-            raise
-        except Exception:
-            pass
+        premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex", cache_ttl=60)}
     return ticks, books, premiums
 
 def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_rest: bool = True, include_forming: bool = False):
@@ -900,8 +926,9 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     candidates=[s for s in pairs if s in ticks and s in books]
     with LIVE_CONTEXT_LOCK:
         LIVE_CONTEXT[mode] = {"quote":quote,"timeframes":list(timeframes),"strategies":list(strategies),"capital":capital,"risk_pct":risk_pct,"leverage":leverage,"min_score":min_score,"ticks":{s:dict(ticks[s]) for s in candidates},"books":{s:dict(books[s]) for s in candidates},"premiums":{s:dict(premiums.get(s,{}) or {}) for s in candidates},"oi_changes":{},"symbols":list(candidates)}
-    # Rank candle subscriptions by 24h quote volume. Full scan coverage remains;
-    # symbols outside the bounded WS subset use shared, rate-limited REST fallback.
+    # Rank candle subscriptions by 24h quote volume. Scans are WebSocket-only:
+    # symbols outside fresh stream coverage are skipped rather than triggering
+    # individualized REST klines across the full exchange universe.
     try:
         import candle_streams
         priorities={s:float(ticks[s].get("quoteVolume",0) or 0) for s in candidates}
@@ -912,23 +939,13 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     def work(sym):
         if cancel_check and cancel_check(): return []
         actual_quote=next((q for q in ("USDT","USDC","USD") if sym.endswith(q)),quote)
+        # OI history is a per-symbol REST endpoint. Do not fan it out across a
+        # full-market scan; OI-based playbooks remain unconfirmed until a
+        # compliant bulk/streaming OI source is implemented.
         oi_change=None; oi_value=None
-        if mode=="Futures" and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal")):
-            try:
-                oi=get_json(FUT+"/fapi/v1/openInterest",{"symbol":sym},cache_ttl=60)
-                oi_value=float(oi.get("openInterest",0))
-                hist=get_json(FUT+"/futures/data/openInterestHist",{"symbol":sym,"period":"5m","limit":2},cache_ttl=120)
-                if len(hist)>=2 and float(hist[-2].get("sumOpenInterest",0))>0:
-                    oi_change=(float(hist[-1]["sumOpenInterest"])/float(hist[-2]["sumOpenInterest"])-1)*100
-            except BinanceRestBlocked:
-                raise
-            except BinanceRestBlocked:
-                raise
-            except Exception:
-                pass
         with LIVE_CONTEXT_LOCK:
             if mode in LIVE_CONTEXT: LIVE_CONTEXT[mode]["oi_changes"][sym]=oi_change
-        rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score,oi_change)
+        rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score,oi_change,allow_rest=False)
         for row in rows:
             if mode=="Futures" and oi_value is not None:
                 row["open_interest"]=oi_value
@@ -986,8 +1003,18 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 pass
     results.sort(key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)
     scan_error=next((x["error"] for x in results if x.get("error") and "Binance REST" in x["error"]),None)
+    try:
+        import candle_streams
+        candle_health = candle_streams.health(mode)
+    except Exception:
+        candle_health = {}
+    oi_requested = mode == "Futures" and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal"))
     return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"universe_pairs":universe_count,
             "selected_pairs":len(pairs),"processed":done,"signals":results,"error":scan_error,
+            "market_data_source":"public WebSocket tickers + WebSocket klines; no per-symbol REST fallback",
+            "candle_coverage_symbols":candle_health.get("coverage_symbols",0),
+            "candle_streams":candle_health.get("streams",0),
+            "open_interest_data":"not fetched during full-market scans; OI playbooks have no live OI confirmation" if oi_requested else "not requested",
             "generated_at":int(time.time()*1000)}
 
 def live_prices(mode: str):
