@@ -66,8 +66,9 @@ async function pollFeedHealth(){
    const priceText=(!x.connected||x.stale)?(!x.connected?'Price feed disconnected':'Price feed stale · '+(age==null?'unknown':age+'s')):('Prices live · '+x.symbols+' symbols · '+age+'s');
    const candleText=k.connected?('Candles WS · '+(k.connected_shards||0)+'/'+(k.connections||0)+' connections · '+(k.coverage_symbols||0)+' symbols · '+(k.streams||0)+' streams · '+(kAge==null?'waiting for updates':kAge+'s ago')):('Candles WS connecting · '+(k.coverage_symbols||0)+' symbols · '+(k.streams||0)+' streams');
    const coverageNote=k.coverage_policy?' · '+k.coverage_policy:'';
+   const bookText=mode==='Futures'?' · book '+(x.book_symbols||0)+' · funding '+(x.premium_symbols||0):' · Spot spread not streamed';
    el.className=(!x.connected||x.stale)?'feedbad':'feedok';
-   el.textContent=priceText+' | '+candleText+coverageNote;
+   el.textContent=priceText+' | '+candleText+bookText+coverageNote;
   }
  }catch(e){for(const id of ['spotFeedState','futuresFeedState']){const el=$(id);if(el){el.className='feedbad';el.textContent='Health check unavailable';}}}
 }
