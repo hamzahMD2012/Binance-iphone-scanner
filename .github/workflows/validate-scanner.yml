@@ -1,7 +1,7 @@
 name: Validate scanner
 on:
   push:
-    branches: [main, fix/scanner-status-recovery-and-docs, fix/binance-rest-ip-safety]
+    branches: [main, fix/scanner-status-recovery-and-docs, fix/binance-rest-ip-safety, feature/separate-spot-isolated-futures]
   pull_request:
   workflow_dispatch:
 jobs:
@@ -24,9 +24,9 @@ jobs:
         run: |
           python - <<'PY'
           import re
-          html = open("static/index.html", encoding="utf-8").read()
+          html = open("static/pro.html", encoding="utf-8").read()
           scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.S)
           assert scripts, "No inline application script found"
-          open("/tmp/scanner-ui.js", "w", encoding="utf-8").write(scripts[-1])
+          open("/tmp/scanner-pro-ui.js", "w", encoding="utf-8").write(scripts[-1])
           PY
-          node --check /tmp/scanner-ui.js
+          node --check /tmp/scanner-pro-ui.js
