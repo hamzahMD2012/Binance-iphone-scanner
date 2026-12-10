@@ -459,6 +459,10 @@ def v2_feed_health():
                       "updated_at":updated,"age_ms":age,
                       "stale":age is None or age>15000,
                       "symbols":feed.get("symbols",0),
+                      "book_symbols":feed.get("book_symbols",0),
+                      "premium_symbols":feed.get("premium_symbols",0),
+                      "book_connected":feed.get("book_connected") if mode=="Futures" else None,
+                      "book_error":feed.get("book_error") if mode=="Futures" else None,
                       "error":feed.get("error")}
     try:
         import candle_streams
