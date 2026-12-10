@@ -662,3 +662,9 @@ def push_subscribe(subscription:dict):
     if not any(x.get('endpoint')==subscription['endpoint'] for x in items): items.append(subscription)
     save_subscriptions(items)
     return {'saved':True,'count':len(items)}
+
+
+@app.get('/pro', response_class=HTMLResponse)
+def separate_market_workspaces():
+    """Serve the separate Spot and USD-M Futures workspaces (manual, read-only)."""
+    return (STATIC/'pro.html').read_text(encoding='utf-8')
