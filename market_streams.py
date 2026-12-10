@@ -26,12 +26,14 @@ _LOCK = threading.RLock()
 _STARTED = False
 THREADS: list[threading.Thread] = []
 _PRICE_MAP: dict[str, dict[str, dict[str, Any]]] = {"Spot": {}, "Futures": {}}
+_BOOK_MAP: dict[str, dict[str, dict[str, Any]]] = {"Spot": {}, "Futures": {}}
+_PREMIUM_MAP: dict[str, dict[str, dict[str, Any]]] = {"Spot": {}, "Futures": {}}
 
 # Spot !ticker@arr was deprecated by Binance. Mini-ticker is the supported
 # all-market alternative. Futures ticker array belongs on the /market route.
 URLS = {
     "Spot": "wss://data-stream.binance.vision/ws/!miniTicker@arr",
-    "Futures": "wss://fstream.binance.com/market/ws/!ticker@arr",
+    "Futures": "wss://fstream.binance.com/market/stream",
 }
 ROTATE_AFTER_SECONDS = 23 * 60 * 60
 
@@ -42,6 +44,19 @@ def snapshot(mode: str) -> dict:
         result = dict(item)
         result["prices"] = list(_PRICE_MAP.get(mode, {}).values())
         result["symbols"] = len(_PRICE_MAP.get(mode, {}))
+        now = int(time.time() * 1000)
+        result["books"] = {
+            symbol: {k: v for k, v in item.items() if k != "received_at"}
+            for symbol, item in _BOOK_MAP.get(mode, {}).items()
+            if now - int(item.get("received_at") or 0) <= 60_000
+        }
+        result["premiums"] = {
+            symbol: {k: v for k, v in item.items() if k != "received_at"}
+            for symbol, item in _PREMIUM_MAP.get(mode, {}).items()
+            if now - int(item.get("received_at") or 0) <= 10_000
+        }
+        result["book_symbols"] = len(result["books"])
+        result["premium_symbols"] = len(result["premiums"])
         return result
 
 
@@ -61,6 +76,14 @@ def _run(mode: str) -> None:
             with _LOCK:
                 FEEDS[mode]["connected"] = True
                 FEEDS[mode]["error"] = None
+            if mode == "Futures":
+                # One public market connection carries the full ticker, all-book,
+                # and all-symbol mark/funding streams. No REST ticker fan-out.
+                ws.send(json.dumps({
+                    "method": "SUBSCRIBE",
+                    "params": ["!ticker@arr", "!bookTicker", "!markPrice@arr@1s"],
+                    "id": 1,
+                }))
             # Binance connections are valid for 24h. Rotate proactively at 23h.
             rotate_timer = threading.Timer(ROTATE_AFTER_SECONDS, ws.close)
             rotate_timer.daemon = True
@@ -69,33 +92,62 @@ def _run(mode: str) -> None:
         def on_message(_ws, message):
             try:
                 payload = json.loads(message)
-                if not isinstance(payload, list):
+                if isinstance(payload, dict) and ("result" in payload or payload.get("id") is not None and "data" not in payload):
+                    return
+                data = payload.get("data", payload) if isinstance(payload, dict) else payload
+                items = data if isinstance(data, list) else [data] if isinstance(data, dict) else []
+                if not items:
                     return
                 now = int(time.time() * 1000)
                 with _LOCK:
                     cache = _PRICE_MAP[mode]
-                    for item in payload:
-                        symbol = item.get("s")
-                        price = item.get("c")
-                        if symbol and price:
-                            cache[symbol] = {
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        symbol = str(item.get("s") or "").upper()
+                        event = item.get("e")
+                        if not symbol:
+                            continue
+                        if event in ("24hrTicker", "24hrMiniTicker") or ("c" in item and "o" in item and "q" in item):
+                            price = item.get("c")
+                            if price:
+                                cache[symbol] = {
+                                    "symbol": symbol,
+                                    "price": price,
+                                    "open_price": item.get("o"),
+                                    "price_change_percent": item.get("P"),
+                                    "quote_volume_24h": item.get("q"),
+                                    "event_time": item.get("E"),
+                                    "received_at": now,
+                                }
+                        elif event == "markPriceUpdate" or ("r" in item and "p" in item and "i" in item):
+                            _PREMIUM_MAP[mode][symbol] = {
                                 "symbol": symbol,
-                                "price": price,
-                                "open_price": item.get("o"),
-                                "price_change_percent": item.get("P"),
-                                "quote_volume_24h": item.get("q"),
-                                "event_time": item.get("E"),
+                                "lastFundingRate": item.get("r"),
+                                "markPrice": item.get("p"),
+                                "indexPrice": item.get("i"),
+                                "nextFundingTime": item.get("T"),
                                 "received_at": now,
                             }
-                    FEEDS[mode].update(
-                        connected=True,
-                        updated_at=now,
-                        symbols=len(cache),
-                        error=None,
-                    )
+                        elif "b" in item and "a" in item and ("u" in item or event == "bookTicker"):
+                            _BOOK_MAP[mode][symbol] = {
+                                "symbol": symbol,
+                                "bidPrice": item.get("b"),
+                                "bidQty": item.get("B"),
+                                "askPrice": item.get("a"),
+                                "askQty": item.get("A"),
+                                "received_at": now,
+                            }
+                    if cache:
+                        FEEDS[mode].update(
+                            connected=True,
+                            updated_at=now,
+                            symbols=len(cache),
+                            error=None,
+                        )
             except Exception as exc:
                 with _LOCK:
-                    FEEDS[mode]["error"] = "Ticker message parse error: " + str(exc)[:180]
+                    FEEDS[mode]["error"] = "Market stream parse error: " + str(exc)[:180]
 
         def on_error(_ws, error):
             with _LOCK:
