@@ -27,7 +27,8 @@ REQUEST_METRICS = {"sent": 0, "cache_hits": 0, "blocked_before_send": 0, "networ
 NEXT_REQUEST_AT = 0.0
 RATE_LIMIT_UNTIL = 0.0
 LAST_WEIGHT_HEADERS = {}
-TARGET_WEIGHT_PER_MINUTE = 600  # conservative combined Spot + USD-M budget per Render instance
+TARGET_WEIGHT_PER_MINUTE = 60  # deliberately tiny budget for shared Render egress IPs
+WEIGHT_HEADER_PAUSE_AT = 300  # pause well before the public 1m IP weight ceiling
 HTTP_CACHE: dict[tuple[str,str], tuple[float,Any]] = {}
 HTTP_CACHE_LOCK = threading.Lock()
 HTTP_CACHE_MAX = 6000
@@ -392,7 +393,8 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
                         for header, value in LAST_WEIGHT_HEADERS.items():
                             if header.lower().endswith("1m"):
                                 try:
-                                    if int(value) >= 1800:
+                                    # Header is IP-wide and includes unrelated Render tenants.
+                                    if int(value) >= WEIGHT_HEADER_PAUSE_AT:
                                         RATE_LIMIT_UNTIL = max(RATE_LIMIT_UNTIL, time.monotonic() + 60)
                                         NEXT_REQUEST_AT = max(NEXT_REQUEST_AT, RATE_LIMIT_UNTIL)
                                         _persist_scheduler_pause(int((time.time() + 60) * 1000))
