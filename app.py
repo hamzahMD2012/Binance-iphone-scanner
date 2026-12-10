@@ -362,6 +362,7 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
                     state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],error=result.get("error"),generated_at=result["generated_at"],last_progress_at=int(time.time()*1000),
                                  market_data_source=result.get("market_data_source"),
                                  candle_coverage_symbols=result.get("candle_coverage_symbols",0),
+                                 candle_ready_symbols=result.get("candle_ready_symbols",0),
                                  candle_streams=result.get("candle_streams",0),
                                  order_book_coverage_symbols=result.get("order_book_coverage_symbols",0),
                                  funding_coverage_symbols=result.get("funding_coverage_symbols",0),
