@@ -210,6 +210,7 @@ def api_symbols(mode: str = 'Futures', quote_asset: str = 'USDT'):
 
 @app.post('/api/scan/all/start')
 def start_all_market_scan(payload: dict):
+    raise HTTPException(410, "Legacy per-symbol REST scanner is disabled. Use /api/v2/scan/start.")
     token = _claim_global_job('legacy-all-market-scan')
     try:
         return _start_all_market_scan_reserved(payload, token)
@@ -525,6 +526,7 @@ def v2_live_signals(mode: str = "Spot"):
 
 @app.post('/api/scan')
 def api_scan(req:ScanRequest):
+    raise HTTPException(410, "Legacy per-symbol REST scanner is disabled. Use /api/v2/scan/start.")
     token = _claim_global_job('legacy-single-scan')
     try:
         return _api_scan_reserved(req)
