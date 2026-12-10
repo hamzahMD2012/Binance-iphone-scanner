@@ -1,7 +1,7 @@
 name: Validate scanner
 on:
   push:
-    branches: [main, fix/scanner-status-recovery-and-docs]
+    branches: [main, fix/scanner-status-recovery-and-docs, fix/singapore-rest-budget-ws-only]
   pull_request:
   workflow_dispatch:
 jobs:
