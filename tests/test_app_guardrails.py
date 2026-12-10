@@ -41,6 +41,22 @@ class ScannerApiGuardrailTests(unittest.TestCase):
                     fcntl.flock(other_worker_fd, fcntl.LOCK_UN)
                     os.close(other_worker_fd)
 
+    def test_unverified_rest_recovery_blocks_scans_before_pair_validation(self):
+        unverified = {"blocked": False, "recovery_verified": False}
+        payload = {
+            "mode": "Spot",
+            "quote_asset": "USDT",
+            "session": "full-spot",
+            "timeframes": ["1m"],
+            "strategies": ["trend_pullback"],
+        }
+        with patch.object(app.intraday_engine, "rest_health", return_value=unverified), \
+             patch.object(app.intraday_engine, "universe", side_effect=AssertionError("must require discovery first")):
+            with self.assertRaises(HTTPException) as raised:
+                app.v2_scan_start(payload)
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertIn("recovery is not verified", str(raised.exception.detail))
+
     def test_rest_block_is_reported_before_pair_validation(self):
         blocked = {
             "blocked": True,
