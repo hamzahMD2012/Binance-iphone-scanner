@@ -501,42 +501,51 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
     return data
 
 def universe(mode: str, quote: str):
+    """Derive active symbols from the live all-market ticker WebSocket, never REST."""
+    import market_streams
     mode, quote = mode.title(), quote.upper()
     if mode not in ("Spot", "Futures") or (quote not in QUOTES and quote != "ALL"):
         raise ValueError("Choose Spot or Isolated Perpetual Futures and USDT, USDC, or USD.")
-    key = (mode, quote); now = time.time()
+    feed = market_streams.snapshot(mode)
+    now_ms = int(time.time() * 1000)
+    updated = int(feed.get("updated_at") or 0)
+    if not feed.get("connected") or not updated or now_ms - updated > 15_000:
+        raise RuntimeError(f"{mode} all-market ticker WebSocket is unavailable or stale; symbol discovery is paused without REST.")
+    assets = ("USDT","USDC","USD") if quote == "ALL" and mode == "Spot" else (
+        ("USDT","USDC") if quote == "ALL" else (quote,)
+    )
+    pairs = set()
+    for item in feed.get("prices", []):
+        symbol = str(item.get("symbol") or "").upper()
+        received = int(item.get("received_at") or 0)
+        if not symbol or now_ms - received > 24 * 60 * 60 * 1000:
+            continue
+        for asset in assets:
+            if not symbol.endswith(asset):
+                continue
+            if mode == "Spot":
+                base_asset = symbol[:-len(asset)]
+                if not base_asset or any(base_asset.endswith(s) for s in ("UP","DOWN","BULL","BEAR")):
+                    continue
+            pairs.add(symbol)
+            break
+    if not pairs:
+        raise RuntimeError(f"{mode} WebSocket ticker cache has not populated the requested quote-asset universe yet.")
+    result = sorted(pairs)
     with CACHE_LOCK:
-        hit = CACHE.get(key)
-        if hit and now-hit[0] < 1800: return list(hit[1])
-    if quote == "ALL":
-        assets = ("USDT","USDC","USD") if mode == "Spot" else ("USDT","USDC")
-        pairs = sorted(set(sym for asset in assets for sym in universe(mode,asset)))
-    elif mode == "Spot":
-        data = get_json(SPOT + "/api/v3/exchangeInfo", cache_ttl=1800)
-        pairs = [x["symbol"] for x in data.get("symbols", [])
-                 if x.get("status") == "TRADING" and x.get("quoteAsset") == quote
-                 and x.get("isSpotTradingAllowed", True)
-                 and not any(x.get("baseAsset","").endswith(s) for s in ("UP","DOWN","BULL","BEAR"))]
-    else:
-        data = get_json(FUT + "/fapi/v1/exchangeInfo", cache_ttl=1800)
-        pairs = [x["symbol"] for x in data.get("symbols", [])
-                 if x.get("status") == "TRADING" and x.get("contractType") == "PERPETUAL"
-                 and x.get("quoteAsset") == quote]
-    pairs.sort()
-    with CACHE_LOCK: CACHE[key] = (now, pairs)
-    return pairs
+        for asset in assets:
+            CACHE[(mode, asset)] = (time.time(), [s for s in result if s.endswith(asset)])
+        CACHE[(mode, quote)] = (time.time(), result)
+    return result
 
 def snapshot(mode: str):
-    """Build one market snapshot from the all-market WebSocket; REST is bulk-only."""
+    """Build the complete available scan snapshot from public WebSocket caches only."""
     import market_streams
     feed = market_streams.snapshot(mode)
     updated = feed.get("updated_at")
     age_ms = int(time.time() * 1000) - int(updated or 0)
     if not feed.get("connected") or not updated or age_ms > 15_000:
-        raise RuntimeError(
-            f"{mode} all-market WebSocket feed is unavailable or stale; refusing REST ticker fallback "
-            "to protect the Binance IP request budget."
-        )
+        raise RuntimeError(f"{mode} all-market WebSocket feed is unavailable or stale; refusing all REST fallback.")
     ticks = {}
     for item in feed.get("prices", []):
         symbol = str(item.get("symbol") or "").upper()
@@ -559,14 +568,8 @@ def snapshot(mode: str):
             continue
     if not ticks:
         raise RuntimeError(f"{mode} WebSocket feed has no usable ticker data.")
-
-    # One cached all-market book snapshot per market; never request bookTicker per pair.
-    base, path = (FUT, "/fapi/v1") if mode == "Futures" else (SPOT, "/api/v3")
-    book = get_json(base + path + "/ticker/bookTicker", cache_ttl=60)
-    books = {x["symbol"]: x for x in book}
-    premiums = {}
-    if mode == "Futures":
-        premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex", cache_ttl=60)}
+    books = dict(feed.get("books") or {})
+    premiums = dict(feed.get("premiums") or {}) if mode == "Futures" else {}
     return ticks, books, premiums
 
 def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_rest: bool = True, include_forming: bool = False):
@@ -923,10 +926,8 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
 def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str], capital: float,
              risk_pct: float, leverage: int, min_score: int, progress=None, cancel_check=None,
              selected_symbols: list[str] | None = None):
-    # Refuse immediately during a Binance restriction; do not discover symbols or schedule workers.
-    health=rest_health()
-    if health["blocked"]:
-        raise BinanceRestBlocked(f"Binance REST blocked (HTTP {health['status']}); {health['retry_in_seconds']}s remain. WebSocket feeds may continue.")
+    # This scan path is deliberately REST-free. Binance REST restrictions do not
+    # prevent a scan when the public ticker and candle WebSockets are healthy.
     pairs=universe(mode,quote)
     universe_count=len(pairs)
     if selected_symbols is not None:
@@ -953,7 +954,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                     ticks[sym]["lastPrice"]=item["price"]
     except Exception:
         pass
-    candidates=[s for s in pairs if s in ticks and s in books]
+    candidates=[s for s in pairs if s in ticks]
     with LIVE_CONTEXT_LOCK:
         LIVE_CONTEXT[mode] = {"quote":quote,"timeframes":list(timeframes),"strategies":list(strategies),"capital":capital,"risk_pct":risk_pct,"leverage":leverage,"min_score":min_score,"ticks":{s:dict(ticks[s]) for s in candidates},"books":{s:dict(books[s]) for s in candidates},"premiums":{s:dict(premiums.get(s,{}) or {}) for s in candidates},"oi_changes":{},"symbols":list(candidates)}
     # Rank candle subscriptions by 24h quote volume. Scans are WebSocket-only:
@@ -1041,15 +1042,19 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     oi_requested = mode == "Futures" and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal"))
     return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"universe_pairs":universe_count,
             "selected_pairs":len(pairs),"processed":done,"signals":results,"error":scan_error,
-            "market_data_source":"public WebSocket tickers + WebSocket klines; no per-symbol REST fallback",
+            "market_data_source":"public WebSocket tickers + WebSocket klines + Futures book/mark streams; zero REST requests during scans",
             "candle_coverage_symbols":candle_health.get("coverage_symbols",0),
             "candle_streams":candle_health.get("streams",0),
+            "order_book_coverage_symbols":len(books),
+            "funding_coverage_symbols":len(premiums),
+            "data_limitations":"Spot spread unavailable unless a per-symbol book stream is added; Futures spread/funding are WebSocket sourced; OI history is not fetched",
             "open_interest_data":"not fetched during full-market scans; OI playbooks have no live OI confirmation" if oi_requested else "not requested",
             "generated_at":int(time.time()*1000)}
 
 def live_prices(mode: str):
-    base,path=(FUT,"/fapi/v1/ticker/price") if mode=="Futures" else (SPOT,"/api/v3/ticker/price")
-    return get_json(base+path)
+    """Return cached public ticker WebSocket data without contacting Binance REST."""
+    ticks, _, _ = snapshot(mode)
+    return [{"symbol": symbol, "price": item["lastPrice"]} for symbol, item in ticks.items()]
 
 
 def live_recalculate(mode: str, max_symbols: int = 60):
