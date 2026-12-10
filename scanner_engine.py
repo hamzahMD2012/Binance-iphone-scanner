@@ -27,7 +27,7 @@ REQUEST_METRICS = {"sent": 0, "cache_hits": 0, "blocked_before_send": 0, "networ
 NEXT_REQUEST_AT = 0.0
 RATE_LIMIT_UNTIL = 0.0
 LAST_WEIGHT_HEADERS = {}
-TARGET_WEIGHT_PER_MINUTE = 600  # conservative combined Spot + USD-M budget per Render instance
+TARGET_WEIGHT_PER_MINUTE = 90  # hard conservative budget for this service; not a substitute for cross-service IP coordination
 HTTP_CACHE: dict[tuple[str,str], tuple[float,Any]] = {}
 HTTP_CACHE_LOCK = threading.Lock()
 HTTP_CACHE_MAX = 6000
@@ -38,6 +38,7 @@ LIVE_LAST_CALC = {}
 # Instance-wide REST circuit breaker: all app workers and the backtest child
 # on this Render instance must stop after a Binance restriction.
 REST_BLOCKED_UNTIL = 0.0
+REST_RECOVERY_VERIFIED = False
 REST_BLOCK_STATUS = None
 REST_BLOCK_REASON = None
 REST_BLOCKED_AT = None
@@ -64,28 +65,42 @@ REST_AUDIT_PATH = Path(os.getenv(
 REST_AUDIT_LOCK_PATH = REST_AUDIT_PATH.with_suffix(REST_AUDIT_PATH.suffix + ".lock")
 
 def _load_rest_block():
-    global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON, REST_BLOCKED_AT
+    global REST_BLOCKED_UNTIL, REST_RECOVERY_VERIFIED
+    global REST_BLOCK_STATUS, REST_BLOCK_REASON, REST_BLOCKED_AT
     global REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
     now_ms = int(time.time() * 1000)
     candidates = []
+    saved_state = None
     try:
         env_ms = int(os.getenv("BINANCE_REST_BLOCKED_UNTIL_MS", "0") or 0)
         if env_ms > now_ms:
             candidates.append({"blocked_until_ms": env_ms, "status": 418,
-                               "reason": "Operator-supplied Binance REST ban expiry"})
+                               "reason": "Operator-supplied Binance REST ban expiry",
+                               "recovery_verified": False})
     except (TypeError, ValueError):
         pass
     try:
         if REST_STATE_PATH.exists():
-            saved = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
-            if int(saved.get("blocked_until_ms", 0)) > now_ms:
-                candidates.append(saved)
+            saved_state = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
+            if not isinstance(saved_state, dict):
+                raise ValueError("REST state must be a JSON object")
+            REST_RECOVERY_VERIFIED = bool(saved_state.get("recovery_verified", False))
+            REST_BLOCK_STATUS = saved_state.get("status")
+            REST_BLOCK_REASON = saved_state.get("reason")
+            REST_BLOCKED_AT = saved_state.get("blocked_at_ms")
+            REST_LAST_ENDPOINT = saved_state.get("last_endpoint")
+            REST_LAST_STATUS = saved_state.get("last_status")
+            REST_LAST_REQUEST_AT = saved_state.get("last_request_at_ms")
+            REST_BLOCKED_UNTIL = int(saved_state.get("blocked_until_ms", 0) or 0) / 1000.0
+            if REST_BLOCKED_UNTIL * 1000 > now_ms:
+                candidates.append(saved_state)
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         # A corrupt/missing local state file must never prevent app startup.
         pass
     if candidates:
         saved = max(candidates, key=lambda x: int(x.get("blocked_until_ms", 0)))
         REST_BLOCKED_UNTIL = int(saved["blocked_until_ms"]) / 1000.0
+        REST_RECOVERY_VERIFIED = bool(saved.get("recovery_verified", False))
         REST_BLOCK_STATUS = saved.get("status", 418)
         REST_BLOCK_REASON = str(saved.get("reason") or "Persisted Binance REST restriction")
         REST_BLOCKED_AT = saved.get("blocked_at_ms") or now_ms
@@ -103,6 +118,7 @@ def _persist_rest_block():
         "last_endpoint": REST_LAST_ENDPOINT,
         "last_status": REST_LAST_STATUS,
         "last_request_at_ms": REST_LAST_REQUEST_AT,
+        "recovery_verified": bool(REST_RECOVERY_VERIFIED),
     }
     try:
         REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -149,6 +165,12 @@ def _refresh_rest_block_from_disk():
             globals()["REST_LAST_ENDPOINT"] = saved.get("last_endpoint")
             globals()["REST_LAST_STATUS"] = saved.get("last_status", REST_BLOCK_STATUS)
             globals()["REST_LAST_REQUEST_AT"] = saved.get("last_request_at_ms", REST_BLOCKED_AT)
+        if "recovery_verified" in saved:
+            globals()["REST_RECOVERY_VERIFIED"] = bool(saved.get("recovery_verified"))
+        if int(saved.get("last_request_at_ms", 0) or 0) >= int(REST_LAST_REQUEST_AT or 0):
+            globals()["REST_LAST_ENDPOINT"] = saved.get("last_endpoint")
+            globals()["REST_LAST_STATUS"] = saved.get("last_status")
+            globals()["REST_LAST_REQUEST_AT"] = saved.get("last_request_at_ms")
 
 _load_rest_block()
 
@@ -160,12 +182,15 @@ def rest_health():
     now = time.time()
     with REST_CIRCUIT_LOCK:
         until = REST_BLOCKED_UNTIL
-        return {"blocked": now < until, "blocked_until": int(until * 1000) if until else None,
+        blocked = now < until
+        return {"blocked": blocked, "blocked_until": int(until * 1000) if until else None,
                 "retry_in_seconds": max(0, int(until - now)), "status": REST_BLOCK_STATUS,
                 "reason": REST_BLOCK_REASON, "blocked_at": REST_BLOCKED_AT,
                 "last_endpoint": REST_LAST_ENDPOINT, "last_status": REST_LAST_STATUS,
                 "last_request_at": REST_LAST_REQUEST_AT,
-                "policy": "All Binance REST requests pause after HTTP 403/418/429; cached data and WebSocket feeds remain available.",
+                "recovery_verified": bool(REST_RECOVERY_VERIFIED),
+                "scan_available": (not blocked) and bool(REST_RECOVERY_VERIFIED),
+                "policy": "All Binance REST requests pause after HTTP 403/418/429; after a restriction, a successful low-weight REST request is required before scans resume.",
                 "request_weight_budget_per_minute": TARGET_WEIGHT_PER_MINUTE,
                 "coordination_scope": "Processes sharing this Render instance filesystem; not separate Render services or hosts"}
 
@@ -353,7 +378,7 @@ def _request_weight(url: str, params: dict | None = None) -> int:
 
 def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: float = 0):
     global NEXT_REQUEST_AT, RATE_LIMIT_UNTIL, LAST_WEIGHT_HEADERS
-    global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON
+    global REST_BLOCKED_UNTIL, REST_RECOVERY_VERIFIED, REST_BLOCK_STATUS, REST_BLOCK_REASON
     global REST_BLOCKED_AT, REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
     key = (url, repr(sorted((params or {}).items())))
     now = time.monotonic()
@@ -429,6 +454,7 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
                         reason = f"Binance {kind}: {detail}".strip()
                         with REST_CIRCUIT_LOCK:
                             REST_BLOCKED_UNTIL = max(REST_BLOCKED_UNTIL, time.time() + wait_seconds)
+                            REST_RECOVERY_VERIFIED = False
                             REST_BLOCK_STATUS = response.status_code
                             REST_BLOCK_REASON = reason
                             REST_BLOCKED_AT = int(time.time() * 1000)
@@ -462,6 +488,10 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
     if blocked_error is not None:
         raise blocked_error
     response.raise_for_status()
+    if response.status_code < 400:
+        with REST_CIRCUIT_LOCK:
+            REST_RECOVERY_VERIFIED = True
+            _persist_rest_block()
     data = response.json()
     if cache_ttl > 0:
         with HTTP_CACHE_LOCK:
@@ -471,46 +501,75 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
     return data
 
 def universe(mode: str, quote: str):
+    """Derive active symbols from the live all-market ticker WebSocket, never REST."""
+    import market_streams
     mode, quote = mode.title(), quote.upper()
     if mode not in ("Spot", "Futures") or (quote not in QUOTES and quote != "ALL"):
         raise ValueError("Choose Spot or Isolated Perpetual Futures and USDT, USDC, or USD.")
-    key = (mode, quote); now = time.time()
+    feed = market_streams.snapshot(mode)
+    now_ms = int(time.time() * 1000)
+    updated = int(feed.get("updated_at") or 0)
+    if not feed.get("connected") or not updated or now_ms - updated > 15_000:
+        raise RuntimeError(f"{mode} all-market ticker WebSocket is unavailable or stale; symbol discovery is paused without REST.")
+    assets = ("USDT","USDC","USD") if quote == "ALL" and mode == "Spot" else (
+        ("USDT","USDC") if quote == "ALL" else (quote,)
+    )
+    pairs = set()
+    for item in feed.get("prices", []):
+        symbol = str(item.get("symbol") or "").upper()
+        received = int(item.get("received_at") or 0)
+        if not symbol or now_ms - received > 24 * 60 * 60 * 1000:
+            continue
+        for asset in assets:
+            if not symbol.endswith(asset):
+                continue
+            if mode == "Spot":
+                base_asset = symbol[:-len(asset)]
+                if not base_asset or any(base_asset.endswith(s) for s in ("UP","DOWN","BULL","BEAR")):
+                    continue
+            pairs.add(symbol)
+            break
+    if not pairs:
+        raise RuntimeError(f"{mode} WebSocket ticker cache has not populated the requested quote-asset universe yet.")
+    result = sorted(pairs)
     with CACHE_LOCK:
-        hit = CACHE.get(key)
-        if hit and now-hit[0] < 1800: return list(hit[1])
-    if quote == "ALL":
-        assets = ("USDT","USDC","USD") if mode == "Spot" else ("USDT","USDC")
-        pairs = sorted(set(sym for asset in assets for sym in universe(mode,asset)))
-    elif mode == "Spot":
-        data = get_json(SPOT + "/api/v3/exchangeInfo", cache_ttl=1800)
-        pairs = [x["symbol"] for x in data.get("symbols", [])
-                 if x.get("status") == "TRADING" and x.get("quoteAsset") == quote
-                 and x.get("isSpotTradingAllowed", True)
-                 and not any(x.get("baseAsset","").endswith(s) for s in ("UP","DOWN","BULL","BEAR"))]
-    else:
-        data = get_json(FUT + "/fapi/v1/exchangeInfo", cache_ttl=1800)
-        pairs = [x["symbol"] for x in data.get("symbols", [])
-                 if x.get("status") == "TRADING" and x.get("contractType") == "PERPETUAL"
-                 and x.get("quoteAsset") == quote]
-    pairs.sort()
-    with CACHE_LOCK: CACHE[key] = (now, pairs)
-    return pairs
+        for asset in assets:
+            CACHE[(mode, asset)] = (time.time(), [s for s in result if s.endswith(asset)])
+        CACHE[(mode, quote)] = (time.time(), result)
+    return result
 
 def snapshot(mode: str):
-    base = FUT if mode == "Futures" else SPOT
-    path = "/fapi/v1" if mode == "Futures" else "/api/v3"
-    tick = get_json(base + path + "/ticker/24hr", cache_ttl=15)
-    book = get_json(base + path + "/ticker/bookTicker", cache_ttl=15)
-    ticks = {x["symbol"]: x for x in tick}
-    books = {x["symbol"]: x for x in book}
-    premiums = {}
-    if mode == "Futures":
+    """Build the complete available scan snapshot from public WebSocket caches only."""
+    import market_streams
+    feed = market_streams.snapshot(mode)
+    updated = feed.get("updated_at")
+    age_ms = int(time.time() * 1000) - int(updated or 0)
+    if not feed.get("connected") or not updated or age_ms > 15_000:
+        raise RuntimeError(f"{mode} all-market WebSocket feed is unavailable or stale; refusing all REST fallback.")
+    ticks = {}
+    for item in feed.get("prices", []):
+        symbol = str(item.get("symbol") or "").upper()
+        price = item.get("price")
+        if not symbol or not price:
+            continue
         try:
-            premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex", cache_ttl=15)}
-        except BinanceRestBlocked:
-            raise
-        except Exception:
-            pass
+            last = float(price)
+            opened = float(item.get("open_price") or 0)
+            change = float(item.get("price_change_percent")) if item.get("price_change_percent") is not None else (
+                (last / opened - 1.0) * 100.0 if opened > 0 else 0.0
+            )
+            ticks[symbol] = {
+                "symbol": symbol,
+                "lastPrice": str(last),
+                "priceChangePercent": str(change),
+                "quoteVolume": str(float(item.get("quote_volume_24h") or 0)),
+            }
+        except (TypeError, ValueError, ZeroDivisionError):
+            continue
+    if not ticks:
+        raise RuntimeError(f"{mode} WebSocket feed has no usable ticker data.")
+    books = dict(feed.get("books") or {})
+    premiums = dict(feed.get("premiums") or {}) if mode == "Futures" else {}
     return ticks, books, premiums
 
 def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_rest: bool = True, include_forming: bool = False):
@@ -867,10 +926,8 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
 def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str], capital: float,
              risk_pct: float, leverage: int, min_score: int, progress=None, cancel_check=None,
              selected_symbols: list[str] | None = None):
-    # Refuse immediately during a Binance restriction; do not discover symbols or schedule workers.
-    health=rest_health()
-    if health["blocked"]:
-        raise BinanceRestBlocked(f"Binance REST blocked (HTTP {health['status']}); {health['retry_in_seconds']}s remain. WebSocket feeds may continue.")
+    # This scan path is deliberately REST-free. Binance REST restrictions do not
+    # prevent a scan when the public ticker and candle WebSockets are healthy.
     pairs=universe(mode,quote)
     universe_count=len(pairs)
     if selected_symbols is not None:
@@ -897,38 +954,47 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                     ticks[sym]["lastPrice"]=item["price"]
     except Exception:
         pass
-    candidates=[s for s in pairs if s in ticks and s in books]
+    candidates=[s for s in pairs if s in ticks]
     with LIVE_CONTEXT_LOCK:
         LIVE_CONTEXT[mode] = {"quote":quote,"timeframes":list(timeframes),"strategies":list(strategies),"capital":capital,"risk_pct":risk_pct,"leverage":leverage,"min_score":min_score,"ticks":{s:dict(ticks[s]) for s in candidates},"books":{s:dict(books[s]) for s in candidates},"premiums":{s:dict(premiums.get(s,{}) or {}) for s in candidates},"oi_changes":{},"symbols":list(candidates)}
-    # Rank candle subscriptions by 24h quote volume. Full scan coverage remains;
-    # symbols outside the bounded WS subset use shared, rate-limited REST fallback.
+    # Rank candle subscriptions by 24h quote volume. Scans are WebSocket-only:
+    # symbols outside fresh stream coverage are skipped rather than triggering
+    # individualized REST klines across the full exchange universe.
     try:
         import candle_streams
         priorities={s:float(ticks[s].get("quoteVolume",0) or 0) for s in candidates}
-        candle_streams.subscribe_universe(mode,candidates,timeframes,priorities)
+        # scan_pair optionally uses 1h/4h context even when those frames are
+        # not selected; subscribe them opportunistically within the same cap.
+        stream_timeframes=list(dict.fromkeys(list(timeframes)+["1h","4h"]))
+        candle_streams.subscribe_universe(mode,candidates,stream_timeframes,priorities)
+        # Only submit pairs with a warmed, fresh history for every selected TF.
+        # No REST backfill is attempted when a symbol/timeframe is cold.
+        ready_candidates=[]
+        for symbol in candidates:
+            # Each selected timeframe becomes eligible independently as its
+            # own 55-candle history warms; a cold 4h frame must not suppress
+            # valid 1m/5m signals from the same symbol.
+            if any(
+                (rows := candle_streams.get_rows(mode,symbol,tf)) is not None
+                and len(rows) >= 55
+                and candle_streams.is_fresh(mode,symbol,tf)
+                for tf in timeframes
+            ):
+                ready_candidates.append(symbol)
+        candidates=ready_candidates
     except Exception:
-        pass
+        candidates=[]
     results=[]
     def work(sym):
         if cancel_check and cancel_check(): return []
         actual_quote=next((q for q in ("USDT","USDC","USD") if sym.endswith(q)),quote)
+        # OI history is a per-symbol REST endpoint. Do not fan it out across a
+        # full-market scan; OI-based playbooks remain unconfirmed until a
+        # compliant bulk/streaming OI source is implemented.
         oi_change=None; oi_value=None
-        if mode=="Futures" and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal")):
-            try:
-                oi=get_json(FUT+"/fapi/v1/openInterest",{"symbol":sym},cache_ttl=60)
-                oi_value=float(oi.get("openInterest",0))
-                hist=get_json(FUT+"/futures/data/openInterestHist",{"symbol":sym,"period":"5m","limit":2},cache_ttl=120)
-                if len(hist)>=2 and float(hist[-2].get("sumOpenInterest",0))>0:
-                    oi_change=(float(hist[-1]["sumOpenInterest"])/float(hist[-2]["sumOpenInterest"])-1)*100
-            except BinanceRestBlocked:
-                raise
-            except BinanceRestBlocked:
-                raise
-            except Exception:
-                pass
         with LIVE_CONTEXT_LOCK:
             if mode in LIVE_CONTEXT: LIVE_CONTEXT[mode]["oi_changes"][sym]=oi_change
-        rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score,oi_change)
+        rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score,oi_change,allow_rest=False)
         for row in rows:
             if mode=="Futures" and oi_value is not None:
                 row["open_interest"]=oi_value
@@ -986,13 +1052,31 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 pass
     results.sort(key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)
     scan_error=next((x["error"] for x in results if x.get("error") and "Binance REST" in x["error"]),None)
-    return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"universe_pairs":universe_count,
+    try:
+        import candle_streams
+        candle_health = candle_streams.health(mode)
+    except Exception:
+        candle_health = {}
+    oi_requested = mode == "Futures" and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal"))
+    if not candidates and not scan_error:
+        scan_error="No selected pairs currently have 55 fresh WebSocket candles on any selected timeframe. Each timeframe becomes eligible independently as its history warms; no REST backfill was attempted."
+    return {"mode":mode,"quote_asset":quote,"total_pairs":len(candidates),"universe_pairs":universe_count,
             "selected_pairs":len(pairs),"processed":done,"signals":results,"error":scan_error,
+            "market_data_source":"public WebSocket tickers + WebSocket klines + Futures book/mark streams; zero REST requests during scans",
+            "candle_ready_symbols":len(candidates),
+            "candle_coverage_symbols":candle_health.get("coverage_symbols",0),
+            "candle_streams":candle_health.get("streams",0),
+            "order_book_coverage_symbols":len(books),
+            "funding_coverage_symbols":len(premiums),
+            "data_limitations":"Spot spread unavailable; Futures spread/funding are WebSocket sourced; OI history is not fetched; candle signals require 55 fresh candles",
+            "rest_requests":0,
+            "open_interest_data":"not fetched during full-market scans; OI playbooks have no live OI confirmation" if oi_requested else "not requested",
             "generated_at":int(time.time()*1000)}
 
 def live_prices(mode: str):
-    base,path=(FUT,"/fapi/v1/ticker/price") if mode=="Futures" else (SPOT,"/api/v3/ticker/price")
-    return get_json(base+path)
+    """Return cached public ticker WebSocket data without contacting Binance REST."""
+    ticks, _, _ = snapshot(mode)
+    return [{"symbol": symbol, "price": item["lastPrice"]} for symbol, item in ticks.items()]
 
 
 def live_recalculate(mode: str, max_symbols: int = 60):

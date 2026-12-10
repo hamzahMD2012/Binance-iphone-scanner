@@ -42,10 +42,12 @@ class PairSelectionTests(unittest.TestCase):
             {},
         )
         mock_scan.side_effect = lambda mode, quote, symbol, *args, **kwargs: [{"symbol": symbol}]
-        result = scanner_engine.run_scan(
-            "Spot", "USDT", ["1m"], ["trend_pullback"], 1000, .5, 3, 65,
-            selected_symbols=["ethusdt", "BTCUSDT", "ETHUSDT"],
-        )
+        with patch("candle_streams.get_rows", return_value=[[0] * 12 for _ in range(55)]), \
+             patch("candle_streams.is_fresh", return_value=True):
+            result = scanner_engine.run_scan(
+                "Spot", "USDT", ["1m"], ["trend_pullback"], 1000, .5, 3, 65,
+                selected_symbols=["ethusdt", "BTCUSDT", "ETHUSDT"],
+            )
         self.assertEqual(result["universe_pairs"], 3)
         self.assertEqual(result["total_pairs"], 2)
         self.assertEqual(result["processed"], 2)

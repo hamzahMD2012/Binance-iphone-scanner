@@ -198,18 +198,11 @@ def _release_global_job(token: str):
 
 @app.get('/api/symbols')
 def api_symbols(mode: str = 'Futures', quote_asset: str = 'USDT'):
-    if discover_symbols is None: raise HTTPException(503, 'Dynamic symbol discovery unavailable')
-    health = intraday_engine.rest_health()
-    if health['blocked']:
-        raise HTTPException(503, f"Binance REST paused (HTTP {health['status']}); retry in {health['retry_in_seconds']}s.")
-    try:
-        items = discover_symbols(mode, quote_asset)
-        return {'mode': mode, 'quote_asset': quote_asset.upper(), 'count': len(items), 'symbols': [x['symbol'] for x in items]}
-    except ValueError as e: raise HTTPException(400, str(e))
-    except Exception as e: raise HTTPException(502, f'Binance metadata unavailable: {e}')
+    raise HTTPException(410, "Legacy REST symbol discovery is disabled. Use /api/v2/universe, which reads the public WebSocket ticker cache.")
 
 @app.post('/api/scan/all/start')
 def start_all_market_scan(payload: dict):
+    raise HTTPException(410, "Legacy per-symbol REST scanner is disabled. Use /api/v2/scan/start.")
     token = _claim_global_job('legacy-all-market-scan')
     try:
         return _start_all_market_scan_reserved(payload, token)
@@ -280,43 +273,23 @@ def _v2_state(session):
         return V2_SCAN_SESSIONS[session]
 @app.get("/api/v2/universe")
 def v2_universe(mode: str = "Spot", quote_asset: str = "USDT"):
-    # Serve a clearly marked stale in-process universe cache during a Binance
-    # restriction, but never represent it as current or allow it to imply that
-    # a scan can run. If no cache exists, return 503 with the breaker details.
+    # The active universe is derived from live all-market public WebSocket tickers.
+    # It remains available during REST bans and never sends an exchange request.
     try:
-        health=intraday_engine.rest_health()
-        if health["blocked"]:
-            mode=mode.title(); quote=quote_asset.upper()
-            if mode not in ("Spot","Futures") or (quote not in intraday_engine.QUOTES and quote!="ALL"):
-                raise HTTPException(400,"Choose Spot or Futures and a supported quote asset.")
-            with intraday_engine.CACHE_LOCK:
-                if quote=="ALL":
-                    assets=("USDT","USDC","USD") if mode=="Spot" else ("USDT","USDC")
-                    cached=sorted(set(sym for asset in assets for sym in intraday_engine.CACHE.get((mode,asset),(0,[]))[1]))
-                else:
-                    cached=list(intraday_engine.CACHE.get((mode,quote),(0,[]))[1])
-            if cached:
-                return {"mode":mode,"quote_asset":quote,"count":len(cached),"symbols":cached,
-                        "stale":True,"scan_available":False,"rest":health,
-                        "message":"Showing previously cached symbols only. Full scans are paused while Binance REST is blocked."}
-            raise HTTPException(status_code=503,detail={
-                "code":"BINANCE_REST_BLOCKED","message":"Binance REST is blocked; no cached active-pair universe is available.",
-                "retry_in_seconds":health["retry_in_seconds"],"status":health["status"],
-                "scan_available":False,"live_feeds_may_continue":True})
         pairs=intraday_engine.universe(mode,quote_asset)
-        return {"mode":mode,"quote_asset":quote_asset.upper(),"count":len(pairs),"symbols":pairs,
-                "stale":False,"scan_available":True}
+        import market_streams
+        feed=market_streams.snapshot(mode.title())
+        return {"mode":mode.title(),"quote_asset":quote_asset.upper(),"count":len(pairs),"symbols":pairs,
+                "stale":False,"scan_available":bool(feed.get("connected") and feed.get("updated_at")),
+                "rest_independent":True,"market_data_source":"public all-market WebSocket ticker cache",
+                "message":"Pair discovery is WebSocket-only. Candle strategy coverage is limited to the currently subscribed high-volume symbols."}
     except HTTPException:
         raise
     except ValueError as e:
         raise HTTPException(400,str(e))
-    except intraday_engine.BinanceRestBlocked as e:
-        health=intraday_engine.rest_health()
-        raise HTTPException(status_code=503,detail={"code":"BINANCE_REST_BLOCKED","message":str(e),
-            "retry_in_seconds":health["retry_in_seconds"],"status":health["status"],
-            "scan_available":False,"live_feeds_may_continue":True})
     except Exception as e:
-        raise HTTPException(502,f"Binance symbol discovery failed: {e}")
+        raise HTTPException(503,{"code":"WEBSOCKET_UNIVERSE_UNAVAILABLE","message":str(e),
+            "scan_available":False,"rest_independent":True})
 @app.post("/api/v2/scan/start")
 def v2_scan_start(payload: dict):
     token = _claim_global_job('v2-market-scan')
@@ -335,11 +308,7 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
     strategies=list(dict.fromkeys(str(x) for x in payload.get("strategies",list(intraday_engine.STRATEGIES))))
     if quote not in intraday_engine.QUOTES and quote!="ALL": raise HTTPException(400,"Quote asset must be USDT, USDC, or USD")
     if mode=="Futures" and quote=="USD": raise HTTPException(400,"Choose USDT or USDC for USD-M perpetual Futures.")
-    # REST health is checked before symbol validation so a blocked exchange
-    # returns a clear 503 without attempting metadata discovery or validation.
-    rest_state=intraday_engine.rest_health()
-    if rest_state["blocked"]:
-        raise HTTPException(503, f"Binance REST temporarily paused (HTTP {rest_state['status']}); retry in {rest_state['retry_in_seconds']}s. WebSocket/live cached data remain available.")
+    # Live scans are REST-free; require a fresh public WebSocket universe/snapshot instead.
     if BACKTEST.get("running") or SCAN_ALL.get("running"):
         raise HTTPException(409,"Another REST-intensive scanner/backtest job is active. Wait for it to finish before starting a scan.")
     if not tfs or any(x not in intraday_engine.TIMEFRAMES for x in tfs): raise HTTPException(400,"Choose supported candle timeframes.")
@@ -390,7 +359,16 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
             result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress,cancel_check=cancel_event.is_set,selected_symbols=selected_symbols)
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token:
-                    state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],error=result.get("error"),generated_at=result["generated_at"],last_progress_at=int(time.time()*1000))
+                    state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],error=result.get("error"),generated_at=result["generated_at"],last_progress_at=int(time.time()*1000),
+                                 market_data_source=result.get("market_data_source"),
+                                 candle_coverage_symbols=result.get("candle_coverage_symbols",0),
+                                 candle_ready_symbols=result.get("candle_ready_symbols",0),
+                                 candle_streams=result.get("candle_streams",0),
+                                 order_book_coverage_symbols=result.get("order_book_coverage_symbols",0),
+                                 funding_coverage_symbols=result.get("funding_coverage_symbols",0),
+                                 data_limitations=result.get("data_limitations"),
+                                 open_interest_data=result.get("open_interest_data"),
+                                 rest_requests=0)
         except Exception as e:
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token: state["error"]=str(e)
@@ -413,7 +391,7 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
         raise
     return {"started":True,"mode":mode,"session":session,"quote_asset":quote,"timeframes":tfs,"strategies":strategies,
             "selected_pairs":len(selected_symbols) if selected_symbols is not None else None,
-            "message":"Scanning the selected active pairs." if selected_symbols is not None else "Scanning all active pairs in this market."}
+            "message":"REST-free WebSocket scan. Each selected timeframe becomes eligible independently after 55 fresh streamed candles; Futures OI history is unavailable."}
 @app.post("/api/v2/scan/stop")
 def v2_scan_stop(payload: dict):
     session=str(payload.get("session",""))
@@ -485,6 +463,10 @@ def v2_feed_health():
                       "updated_at":updated,"age_ms":age,
                       "stale":age is None or age>15000,
                       "symbols":feed.get("symbols",0),
+                      "book_symbols":feed.get("book_symbols",0),
+                      "premium_symbols":feed.get("premium_symbols",0),
+                      "book_connected":feed.get("book_connected") if mode=="Futures" else None,
+                      "book_error":feed.get("book_error") if mode=="Futures" else None,
                       "error":feed.get("error")}
     try:
         import candle_streams
@@ -525,6 +507,7 @@ def v2_live_signals(mode: str = "Spot"):
 
 @app.post('/api/scan')
 def api_scan(req:ScanRequest):
+    raise HTTPException(410, "Legacy per-symbol REST scanner is disabled. Use /api/v2/scan/start.")
     token = _claim_global_job('legacy-single-scan')
     try:
         return _api_scan_reserved(req)
@@ -547,6 +530,7 @@ def _api_scan_reserved(req:ScanRequest):
 
 @app.post('/api/backtest/start')
 def start_backtest(payload:dict):
+    raise HTTPException(503, "Historical backtesting is temporarily disabled on the shared Render egress path. The current 180-day downloader uses Binance REST klines and could trigger another IP ban. A bulk historical archive data source must be implemented before re-enabling it.")
     token = _claim_global_job('historical-backtest')
     try:
         return _start_backtest_reserved(payload, token)
