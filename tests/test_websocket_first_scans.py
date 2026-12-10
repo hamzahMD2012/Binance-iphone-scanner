@@ -70,6 +70,8 @@ class WebsocketFirstScanTests(unittest.TestCase):
              )), \
              patch.object(market_streams, "snapshot", return_value={"connected": False, "updated_at": None, "prices": []}), \
              patch.object(candle_streams, "subscribe_universe"), \
+             patch.object(candle_streams, "get_rows", return_value=[[0]*12 for _ in range(55)]), \
+             patch.object(candle_streams, "is_fresh", return_value=True), \
              patch.object(engine, "get_json") as rest, \
              patch.object(engine, "scan_pair", return_value=[]) as pair_scan:
             result = engine.run_scan(
