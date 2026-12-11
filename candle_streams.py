@@ -22,7 +22,7 @@ CORE_LIQUID_SYMBOLS = (
 )
 FRESH_MS=30_000
 ROTATE_SECONDS=23*60*60
-ALLOWED_TFS={"1m","3m","5m","15m","30m","1h","2h","4h"}
+ALLOWED_TFS={"1m","3m","5m","15m","30m","1h","2h","4h","1d","1w"}
 LOCK=threading.RLock()
 CACHE: dict[tuple[str,str,str],list[list[Any]]]={}
 LAST_WS: dict[tuple[str,str,str],int]={}
