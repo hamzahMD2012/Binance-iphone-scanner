@@ -341,7 +341,7 @@ def _request_weight(url: str, params: dict | None = None) -> int:
         return 10
     if path.endswith("/openInterestHist"):
         return 1
-    if path.endswith("/openInterest"):
+    if path.endswith("/openInterest") or path.endswith("/fundingRate"):
         return 1
     if path.endswith("/ticker/price"):
         if "/api/v3/" in path:
