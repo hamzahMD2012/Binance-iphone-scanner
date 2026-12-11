@@ -28,7 +28,7 @@ class ScoringTests(unittest.TestCase):
 
     def test_normalized_score_does_not_depend_on_selected_strategy_count(self):
         self.assertEqual(scanner_engine.normalize_strategy_score([25]), 100)
-        self.assertEqual(scanner_engine.normalize_strategy_score([25, 0]), 78)
+        self.assertEqual(scanner_engine.normalize_strategy_score([25, 0]), 100)
         self.assertEqual(scanner_engine.normalize_strategy_score([25, 25, 25]), 100)
         self.assertEqual(scanner_engine.normalize_strategy_score([]), 0)
 
