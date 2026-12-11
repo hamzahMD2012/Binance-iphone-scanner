@@ -942,7 +942,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             best_strategy=next((k for k in selected if float(parts.get(k,0))==best),selected[0])
             triggered,trigger_reason=entry_trigger(f,side,best_strategy)
             qualified=bool(score>=min_score and triggered)
-            setup_state="TRIGGERED" if triggered else "ARMED" if score>=max(45,min_score-10) else "WATCH"
+            setup_state="QUALIFIED" if qualified else "TRIGGERED_LOW_SCORE" if triggered else "ARMED" if score>=max(45,min_score-10) else "WATCH"
             micro={}
             micro_adjustment=0
             try:
@@ -951,13 +951,15 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 if micro.get("status")=="ok" and int(micro.get("depth_age_ms",999999))<=10000:
                     imb=float(micro.get("book",{}).get("weighted_imbalance_pct",0) or 0)
                     prof=micro.get("volume_profile_15m",{}) or {}
-                    delta_pct=float(prof.get("delta_pct",0) or 0)
+                    # Do not treat a short post-subscription sample as a complete 15m delta.
+                    delta_usable=(int(prof.get("trades",0) or 0)>=20 and float(prof.get("observed_window_pct",0) or 0)>=50)
+                    delta_pct=float(prof.get("delta_pct",0) or 0) if delta_usable else 0.0
                     if side in ("BUY","LONG"):
                         micro_adjustment += 2 if imb>=15 else -2 if imb<=-20 else 0
-                        micro_adjustment += 2 if delta_pct>=8 else -2 if delta_pct<=-12 else 0
+                        if delta_usable: micro_adjustment += 2 if delta_pct>=8 else -2 if delta_pct<=-12 else 0
                     else:
                         micro_adjustment += 2 if imb<=-15 else -2 if imb>=20 else 0
-                        micro_adjustment += 2 if delta_pct<=-8 else -2 if delta_pct>=12 else 0
+                        if delta_usable: micro_adjustment += 2 if delta_pct<=-8 else -2 if delta_pct>=12 else 0
                     if mode=="Futures":
                         liq=micro.get("liquidations_15m") or {}
                         liq_buy=float(liq.get("buy_side_notional",0) or 0)
@@ -968,7 +970,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 micro={}
             score=max(0,min(100,score+micro_adjustment))
             qualified=bool(score>=min_score and triggered)
-            setup_state="TRIGGERED" if triggered else "ARMED" if score>=max(45,min_score-10) else "WATCH"
+            setup_state="QUALIFIED" if qualified else "TRIGGERED_LOW_SCORE" if triggered else "ARMED" if score>=max(45,min_score-10) else "WATCH"
             out.append({
                 "mode":mode,"quote_asset":quote,"symbol":symbol,"timeframe":tf,"side":side,
                 "score":score,"components":components,"qualified":qualified,
@@ -980,6 +982,8 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 "price":price,"signal_close":signal_close,"entry":entry,"entry_vs_signal_close_pct":((entry/signal_close-1)*100) if signal_close else None,"stop":stop,"target1":tp1,"target2":tp2,
                 "qty_est":qty,"notional_est":notional,"risk_usdt":actual_risk,"risk_cap_usdt":risk_cap,
                 "margin_est":notional/leverage if mode=="Futures" and leverage else notional,
+                "margin_estimate_note":"Initial-margin approximation only; maintenance tiers, fees and actual liquidation price are not modeled." if mode=="Futures" else None,
+                "liquidation_price_estimate":None,
                 "leverage":leverage if mode=="Futures" else 1,
                 "change_1h_pct":(float(frames["1h"].iloc[-1].close)/float(frames["1h"].iloc[-2].close)-1)*100 if frames.get("1h") is not None else None,
                 "change_4h_pct":(float(frames["4h"].iloc[-1].close)/float(frames["4h"].iloc[-2].close)-1)*100 if frames.get("4h") is not None else None,
