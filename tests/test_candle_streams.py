@@ -24,6 +24,18 @@ class CandleStreamSafetyTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][0], 1700000000000)
 
+    def test_rest_seed_can_mark_history_fresh_for_initial_scoring(self):
+        key=("Spot","SEEDTESTUSDT","5m")
+        with candle_streams.LOCK:
+            candle_streams.CACHE.pop(key,None)
+            candle_streams.LAST_WS.pop(key,None)
+        candle_streams.seed(*key, [[1700000000000,"1","2","0.5","1.5","10",1700000299999,"15",10,"6","9","0"]]*60)
+        self.assertFalse(candle_streams.is_fresh(*key))
+        candle_streams.mark_seeded(*key)
+        self.assertTrue(candle_streams.is_fresh(*key))
+        with candle_streams.LOCK:
+            candle_streams.CACHE.pop(key,None)
+            candle_streams.LAST_WS.pop(key,None)
 
     def test_live_feed_symbol_ranking_uses_cached_quote_volume_without_rest(self):
         now=int(time.time()*1000)

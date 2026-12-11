@@ -1,8 +1,10 @@
 """Intraday all-market scanner. Public Binance market data only; never submits orders."""
 from __future__ import annotations
-import threading, time, re, os
+import threading, time, re, os, json, fcntl
+from pathlib import Path
 from email.utils import parsedate_to_datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from collections import deque
 from typing import Any
 import numpy as np
 import pandas as pd
@@ -11,17 +13,21 @@ import requests
 SPOT = "https://api.binance.com"
 FUT = "https://fapi.binance.com"
 QUOTES = {"USDT", "USDC", "USD"}
-TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h", "2h", "4h"}
-STRATEGIES = {"trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion", "anchored_vwap", "oi_price_confirmation", "funding_extreme_reversal", "opening_range_breakout", "rsi_reset_continuation", "bollinger_squeeze", "support_rejection", "volume_climax_reversal", "relative_volume_trend", "turtle_soup", "equal_level_sweep", "cvd_divergence", "breaker_block", "mitigation_block", "premium_discount", "absorption_exhaustion", "oi_acceleration", "oi_flush_reversal"}
+TIMEFRAMES = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "1d", "1w"}
+STRATEGIES = {"macd_momentum", "money_flow_confirmation", "donchian_breakout", "trend_strength_adx", "trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion", "anchored_vwap", "oi_price_confirmation", "funding_extreme_reversal", "opening_range_breakout", "rsi_reset_continuation", "bollinger_squeeze", "support_rejection", "volume_climax_reversal", "relative_volume_trend", "turtle_soup", "equal_level_sweep", "cvd_divergence", "breaker_block", "mitigation_block", "premium_discount", "absorption_exhaustion", "oi_acceleration", "oi_flush_reversal"}
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.1"})
 CACHE: dict[tuple[str,str], tuple[float,list[str]]] = {}
 CACHE_LOCK = threading.Lock()
 REQUEST_LOCK = threading.Lock()
+HTTP_SEND_LOCK = threading.Lock()
+REQUEST_AUDIT_LOCK = threading.Lock()
+REQUEST_AUDIT = deque(maxlen=250)
+REQUEST_METRICS = {"sent": 0, "cache_hits": 0, "blocked_before_send": 0, "network_errors": 0}
 NEXT_REQUEST_AT = 0.0
 RATE_LIMIT_UNTIL = 0.0
 LAST_WEIGHT_HEADERS = {}
-TARGET_WEIGHT_PER_MINUTE = 600
+TARGET_WEIGHT_PER_MINUTE = 120  # hard conservative combined Spot + USD-M budget per Render instance; shared egress may include other services
 HTTP_CACHE: dict[tuple[str,str], tuple[float,Any]] = {}
 HTTP_CACHE_LOCK = threading.Lock()
 HTTP_CACHE_MAX = 6000
@@ -29,8 +35,8 @@ LIVE_CONTEXT = {}
 LIVE_CONTEXT_LOCK = threading.Lock()
 LIVE_LAST_CALC = {}
 
-# Process-wide REST circuit breaker: a Binance restriction must stop BOTH
-# full-market and Bullseye workflows before they can add more IP-level load.
+# Instance-wide REST circuit breaker: all app workers and the backtest child
+# on this Render instance must stop after a Binance restriction.
 REST_BLOCKED_UNTIL = 0.0
 REST_BLOCK_STATUS = None
 REST_BLOCK_REASON = None
@@ -40,22 +46,117 @@ REST_LAST_STATUS = None
 REST_LAST_REQUEST_AT = None
 REST_CIRCUIT_LOCK = threading.Lock()
 
-# Preserve a known Binance ban across Render restarts/deploys. Set this only
-# from Binance's absolute "banned until" timestamp; it expires automatically.
-try:
-    _persisted_ban_ms = int(os.getenv("BINANCE_REST_BLOCKED_UNTIL_MS", "0") or 0)
-    if _persisted_ban_ms > int(time.time() * 1000):
-        REST_BLOCKED_UNTIL = _persisted_ban_ms / 1000.0
-        REST_BLOCK_STATUS = 418
-        REST_BLOCK_REASON = "Persisted Binance HTTP 418 ban; REST remains paused until the supplied expiry."
-        REST_BLOCKED_AT = int(time.time() * 1000)
-except (TypeError, ValueError):
-    pass
+# Persist the circuit-breaker expiry to the local filesystem so an ordinary
+# process restart does not immediately resume REST traffic. Render Free has an
+# ephemeral filesystem: this is restart protection, NOT durable protection
+# across instance replacement/redeploy. An explicit environment expiry remains
+# available as an operator-supplied fallback.
+REST_STATE_PATH = Path(os.getenv(
+    "BINANCE_REST_STATE_FILE",
+    str(Path(__file__).resolve().parent / "data" / "binance_rest_circuit.json")
+))
+REST_STATE_LOCK_PATH = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".lock")
+REST_SEND_LOCK_PATH = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".send.lock")
+REST_AUDIT_PATH = Path(os.getenv(
+    "BINANCE_REST_AUDIT_FILE",
+    str(Path(__file__).resolve().parent / "data" / "binance_rest_audit.jsonl")
+))
+REST_AUDIT_LOCK_PATH = REST_AUDIT_PATH.with_suffix(REST_AUDIT_PATH.suffix + ".lock")
+
+def _load_rest_block():
+    global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON, REST_BLOCKED_AT
+    global REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
+    now_ms = int(time.time() * 1000)
+    candidates = []
+    try:
+        env_ms = int(os.getenv("BINANCE_REST_BLOCKED_UNTIL_MS", "0") or 0)
+        if env_ms > now_ms:
+            candidates.append({"blocked_until_ms": env_ms, "status": 418,
+                               "reason": "Operator-supplied Binance REST ban expiry"})
+    except (TypeError, ValueError):
+        pass
+    try:
+        if REST_STATE_PATH.exists():
+            saved = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
+            if int(saved.get("blocked_until_ms", 0)) > now_ms:
+                candidates.append(saved)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        # A corrupt/missing local state file must never prevent app startup.
+        pass
+    if candidates:
+        saved = max(candidates, key=lambda x: int(x.get("blocked_until_ms", 0)))
+        REST_BLOCKED_UNTIL = int(saved["blocked_until_ms"]) / 1000.0
+        REST_BLOCK_STATUS = saved.get("status", 418)
+        REST_BLOCK_REASON = str(saved.get("reason") or "Persisted Binance REST restriction")
+        REST_BLOCKED_AT = saved.get("blocked_at_ms") or now_ms
+        REST_LAST_ENDPOINT = saved.get("last_endpoint")
+        REST_LAST_STATUS = saved.get("last_status", REST_BLOCK_STATUS)
+        REST_LAST_REQUEST_AT = saved.get("last_request_at_ms", REST_BLOCKED_AT)
+
+def _persist_rest_block():
+    """Atomically persist the longest active block for sibling worker processes."""
+    payload = {
+        "blocked_until_ms": int(REST_BLOCKED_UNTIL * 1000),
+        "status": REST_BLOCK_STATUS,
+        "reason": REST_BLOCK_REASON,
+        "blocked_at_ms": REST_BLOCKED_AT,
+        "last_endpoint": REST_LAST_ENDPOINT,
+        "last_status": REST_LAST_STATUS,
+        "last_request_at_ms": REST_LAST_REQUEST_AT,
+    }
+    try:
+        REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(REST_STATE_LOCK_PATH, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                try:
+                    saved = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    saved = {}
+                if int(saved.get("blocked_until_ms", 0) or 0) > payload["blocked_until_ms"]:
+                    payload.update(saved)
+                for key in ("scheduler_next_request_at_ms", "scheduler_rate_limit_until_ms"):
+                    payload[key] = max(int(payload.get(key, 0) or 0),
+                                       int(saved.get(key, 0) or 0))
+                temporary = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".tmp")
+                temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+                os.replace(temporary, REST_STATE_PATH)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def _refresh_rest_block_from_disk():
+    """Refresh process-local state from the shared file used by the backtest child."""
+    try:
+        REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(REST_STATE_LOCK_PATH, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
+            try:
+                saved = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return
+    saved_until = int(saved.get("blocked_until_ms", 0) or 0) / 1000.0
+    with REST_CIRCUIT_LOCK:
+        if saved_until > REST_BLOCKED_UNTIL:
+            globals()["REST_BLOCKED_UNTIL"] = saved_until
+            globals()["REST_BLOCK_STATUS"] = saved.get("status", 418)
+            globals()["REST_BLOCK_REASON"] = str(saved.get("reason") or "Persisted Binance REST restriction")
+            globals()["REST_BLOCKED_AT"] = saved.get("blocked_at_ms")
+            globals()["REST_LAST_ENDPOINT"] = saved.get("last_endpoint")
+            globals()["REST_LAST_STATUS"] = saved.get("last_status", REST_BLOCK_STATUS)
+            globals()["REST_LAST_REQUEST_AT"] = saved.get("last_request_at_ms", REST_BLOCKED_AT)
+
+_load_rest_block()
 
 class BinanceRestBlocked(RuntimeError):
     pass
 
 def rest_health():
+    _refresh_rest_block_from_disk()
     now = time.time()
     with REST_CIRCUIT_LOCK:
         until = REST_BLOCKED_UNTIL
@@ -64,134 +165,309 @@ def rest_health():
                 "reason": REST_BLOCK_REASON, "blocked_at": REST_BLOCKED_AT,
                 "last_endpoint": REST_LAST_ENDPOINT, "last_status": REST_LAST_STATUS,
                 "last_request_at": REST_LAST_REQUEST_AT,
-                "policy": "All Binance REST requests pause after HTTP 403/418/429; cached data and WebSocket feeds remain available."}
+                "policy": "All Binance REST requests pause after HTTP 403/418/429; cached data and WebSocket feeds remain available.",
+                "request_weight_budget_per_minute": TARGET_WEIGHT_PER_MINUTE,
+                "coordination_scope": "Processes sharing this Render instance filesystem; not separate Render services or hosts"}
 
 def _assert_rest_available():
     health = rest_health()
     if health["blocked"]:
+        with REQUEST_AUDIT_LOCK:
+            REQUEST_METRICS["blocked_before_send"] += 1
         raise BinanceRestBlocked(
             f"Binance REST circuit breaker is OPEN (HTTP {health['status']}). "
             f"All REST requests are paused for {health['retry_in_seconds']} more seconds. "
             f"WebSocket feeds and cached data may still be available."
         )
 
-def _request_weight(url: str, params: dict | None = None) -> int:
-    """Conservative IP-weight estimates for the public endpoints used here."""
+def _reserve_global_request_slot(interval_seconds: float) -> int:
+    """Reserve the next weighted request slot across processes on this container."""
+    REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    blocked = False
+    scheduled_ms = 0
+    with open(REST_STATE_LOCK_PATH, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            try:
+                raw_state = REST_STATE_PATH.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                state = {}
+            else:
+                try:
+                    state = json.loads(raw_state)
+                    if not isinstance(state, dict):
+                        raise ValueError("REST state must be a JSON object")
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    raise RuntimeError(
+                        "Binance REST state is unreadable; refusing to send REST requests"
+                    ) from exc
+            now_ms = int(time.time() * 1000)
+            blocked = int(state.get("blocked_until_ms", 0) or 0) > now_ms
+            if not blocked:
+                scheduled_ms = max(
+                    now_ms,
+                    int(state.get("scheduler_next_request_at_ms", 0) or 0),
+                    int(state.get("scheduler_rate_limit_until_ms", 0) or 0),
+                )
+                state["scheduler_next_request_at_ms"] = scheduled_ms + max(1, int(interval_seconds * 1000))
+                temporary = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".tmp")
+                temporary.write_text(json.dumps(state, separators=(",", ":")), encoding="utf-8")
+                os.replace(temporary, REST_STATE_PATH)
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    if blocked:
+        _refresh_rest_block_from_disk()
+        _assert_rest_available()
+    delay = scheduled_ms / 1000.0 - time.time()
+    if delay > 0:
+        time.sleep(delay)
+    return scheduled_ms
+
+
+def _persist_scheduler_pause(until_epoch_ms: int):
+    """Persist a response-header cooldown so sibling processes also pause."""
+    try:
+        REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(REST_STATE_LOCK_PATH, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                try:
+                    state = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    state = {}
+                state["scheduler_rate_limit_until_ms"] = max(
+                    int(state.get("scheduler_rate_limit_until_ms", 0) or 0), int(until_epoch_ms))
+                temporary = REST_STATE_PATH.with_suffix(REST_STATE_PATH.suffix + ".tmp")
+                temporary.write_text(json.dumps(state, separators=(",", ":")), encoding="utf-8")
+                os.replace(temporary, REST_STATE_PATH)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def _audit_request(endpoint, status, elapsed_ms, weight_headers=None, error=None,
+                   request_params=None, estimated_weight=None):
     from urllib.parse import urlparse
-    path=urlparse(url).path
-    p=params or {}
-    symbol=bool(p.get("symbol"))
-    if path.endswith("/exchangeInfo"): return 1
+    parsed = urlparse(endpoint)
+    market = "Futures" if parsed.netloc.startswith("fapi.") else "Spot" if parsed.netloc.startswith("api.") else "Unknown"
+    safe_keys = {"symbol", "symbols", "interval", "limit", "startTime", "endTime", "period", "pair"}
+    safe_params = {k: v for k, v in (request_params or {}).items() if k in safe_keys}
+    item = {"at_ms": int(time.time()*1000), "market": market, "endpoint": parsed.path,
+            "params": safe_params, "estimated_weight": estimated_weight,
+            "status": status, "elapsed_ms": round(float(elapsed_ms), 1),
+            "weight_headers": dict(weight_headers or {}),
+            "error": str(error)[:180] if error else None,
+            "thread": threading.current_thread().name, "pid": os.getpid()}
+    with REQUEST_AUDIT_LOCK:
+        REQUEST_AUDIT.append(item)
+        REQUEST_METRICS["network_errors" if status == "NETWORK_ERROR" else "sent"] += 1
+    try:
+        REST_AUDIT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(REST_AUDIT_LOCK_PATH, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                with open(REST_AUDIT_PATH, "a", encoding="utf-8") as audit_file:
+                    audit_file.write(json.dumps(item, separators=(",", ":"), default=str) + "\n")
+                if REST_AUDIT_PATH.stat().st_size > 5 * 1024 * 1024:
+                    lines = REST_AUDIT_PATH.read_text(encoding="utf-8").splitlines()
+                    temporary = REST_AUDIT_PATH.with_suffix(REST_AUDIT_PATH.suffix + ".tmp")
+                    temporary.write_text("\n".join(lines[-10000:]) + "\n", encoding="utf-8")
+                    os.replace(temporary, REST_AUDIT_PATH)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def rest_diagnostics(limit=50):
+    count = max(1, min(int(limit), 250))
+    try:
+        lines = REST_AUDIT_PATH.read_text(encoding="utf-8").splitlines()[-count:]
+        recent = [json.loads(line) for line in lines if line.strip()]
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        with REQUEST_AUDIT_LOCK:
+            recent = list(REQUEST_AUDIT)[-count:]
+    with REQUEST_AUDIT_LOCK:
+        metrics = dict(REQUEST_METRICS)
+        headers = dict(LAST_WEIGHT_HEADERS)
+    return {"metrics": metrics, "metrics_scope": "current process only",
+            "last_weight_headers": headers, "recent_requests": recent,
+            "audit_capacity": 10000,
+            "audit_storage": "shared local JSONL across processes on this instance; ephemeral across instance replacement"}
+
+def _request_weight(url: str, params: dict | None = None) -> int:
+    """Endpoint-specific conservative IP weights for the public Spot and USD-M APIs."""
+    from urllib.parse import urlparse
+    path = urlparse(url).path
+    p = params or {}
+    symbol = bool(p.get("symbol"))
+    symbols = p.get("symbols")
+    if isinstance(symbols, str):
+        try:
+            symbols = json.loads(symbols)
+        except (TypeError, ValueError):
+            symbols = [symbols] if symbols else []
+    symbol_count = len(symbols) if isinstance(symbols, (list, tuple)) else 0
+
+    if path.endswith("/exchangeInfo"):
+        return 20 if "/api/v3/" in path else 1
+    if path.endswith("/time") or path.endswith("/ping"):
+        return 1
     if path.endswith("/ticker/24hr"):
-        if "/api/v3/" in path: return 80 if not p else (40 if len(p.get("symbols", [])) > 20 else 2)
-        return 40 if not symbol else 1
+        if "/api/v3/" in path:
+            if symbol or 0 < symbol_count <= 20:
+                return 2
+            if 20 < symbol_count <= 100:
+                return 40
+            return 80
+        return 1 if symbol else 40
     if path.endswith("/ticker/bookTicker"):
-        if "/api/v3/" in path: return 4 if not p else 2
-        return 5 if not symbol else 2
-    if path.endswith("/premiumIndex"): return 10 if not symbol else 1
-    if path.endswith("/klines"): return 2 if "/api/v3/" in path else 1
-    if path.endswith("/openInterestHist"): return 1
-    if path.endswith("/openInterest"): return 1
-    if path.endswith("/ticker/price"): return 2 if not symbol else 1
-    return 2
+        if "/api/v3/" in path:
+            return 2 if symbol else 4
+        return 2 if symbol else 5
+    if path.endswith("/premiumIndex"):
+        return 1 if symbol else 10
+    if path.endswith("/klines"):
+        if "/api/v3/" in path:
+            return 2
+        limit = int(p.get("limit", 500) or 500)
+        if limit < 100:
+            return 1
+        if limit < 500:
+            return 2
+        if limit <= 1000:
+            return 5
+        return 10
+    if path.endswith("/openInterestHist"):
+        return 1
+    if path.endswith("/openInterest") or path.endswith("/fundingRate"):
+        return 1
+    if path.endswith("/ticker/price"):
+        if "/api/v3/" in path:
+            return 2 if symbol else 4
+        return 1 if symbol else 2
+    # Unknown endpoints fail closed with a deliberately high estimated weight.
+    return 200
+
 
 def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: float = 0):
     global NEXT_REQUEST_AT, RATE_LIMIT_UNTIL, LAST_WEIGHT_HEADERS
     global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON
     global REST_BLOCKED_AT, REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
-    key=(url,repr(sorted((params or {}).items())))
-    now=time.monotonic()
-    if cache_ttl>0:
+    key = (url, repr(sorted((params or {}).items())))
+    now = time.monotonic()
+    if cache_ttl > 0:
         with HTTP_CACHE_LOCK:
-            hit=HTTP_CACHE.get(key)
-            if hit and now-hit[0]<cache_ttl: return hit[1]
-    _assert_rest_available()
-    weight=_request_weight(url,params)
-    interval=60.0*weight/TARGET_WEIGHT_PER_MINUTE
-    while True:
-        _assert_rest_available()
-        with REQUEST_LOCK:
-            now=time.monotonic()
-            scheduled=max(now,NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
-            NEXT_REQUEST_AT=scheduled+interval
-        delay=scheduled-time.monotonic()
-        if delay>0: time.sleep(delay)
-        _assert_rest_available()
-        with REQUEST_LOCK:
-            if time.monotonic() >= RATE_LIMIT_UNTIL and time.monotonic() >= scheduled:
-                break
-    # Recheck immediately before sending: another worker may have tripped the
-    # breaker while this request was waiting in the weighted queue.
-    _assert_rest_available()
-    try:
-        r=SESSION.get(url,params=params,timeout=timeout)
-    except requests.RequestException:
-        raise
-    endpoint=url.split("?",1)[0]
-    with REQUEST_LOCK:
-        LAST_WEIGHT_HEADERS={k:v for k,v in r.headers.items() if k.lower().startswith("x-mbx-used-weight")}
-        for hk,hv in LAST_WEIGHT_HEADERS.items():
-            if hk.lower().endswith("1m"):
-                try:
-                    if int(hv) >= 1800:
-                        RATE_LIMIT_UNTIL=max(RATE_LIMIT_UNTIL,time.monotonic()+60)
-                        NEXT_REQUEST_AT=max(NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
-                except (TypeError,ValueError):
-                    pass
-    if r.status_code in (403,418,429):
-        detail=""
-        try:
-            payload=r.json()
-            detail=str(payload.get("msg") or payload.get("message") or "")
-        except Exception:
-            detail=(r.text or "")[:300]
+            hit = HTTP_CACHE.get(key)
+            if hit and now - hit[0] < cache_ttl:
+                with REQUEST_AUDIT_LOCK:
+                    REQUEST_METRICS["cache_hits"] += 1
+                return hit[1]
 
-        # Binance 418 bodies may contain "banned until <epoch-ms>".
-        # This absolute timestamp is authoritative; do not mistake it for
-        # a Retry-After duration (which would create a vastly longer lockout).
-        banned_match=re.search(r"banned\s+until\s+(\d{13})", detail, re.I)
-        if banned_match:
-            banned_until_ms=int(banned_match.group(1))
-            wait_seconds=max(1, int(banned_until_ms / 1000 - time.time()))
-        else:
-            retry_after=r.headers.get("Retry-After")
-            wait_seconds=900 if r.status_code==418 else 300
-            if retry_after:
+    weight = _request_weight(url, params)
+    interval = 60.0 * weight / TARGET_WEIGHT_PER_MINUTE
+    endpoint = url.split("?", 1)[0]
+    send_started = time.monotonic()
+    blocked_error = None
+    response = None
+    try:
+        # Both the Python lock and OS lock serialize every REST send across
+        # app workers and the separate backtest process on this Render instance.
+        with HTTP_SEND_LOCK:
+            REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with open(REST_SEND_LOCK_PATH, "a+", encoding="utf-8") as send_lock_file:
+                fcntl.flock(send_lock_file.fileno(), fcntl.LOCK_EX)
                 try:
-                    wait_seconds=max(1, int(float(retry_after)))
-                except (TypeError,ValueError):
-                    try:
-                        retry_at=parsedate_to_datetime(retry_after).timestamp()
-                        wait_seconds=max(1, int(retry_at-time.time()))
-                    except Exception:
-                        pass
-        kind=("WAF BLOCK (403)" if r.status_code==403 else "IP BAN (418)" if r.status_code==418 else "RATE LIMIT (429)")
-        reason=f"Binance {kind}: {detail}".strip()
-        with REST_CIRCUIT_LOCK:
-            REST_BLOCKED_UNTIL=max(REST_BLOCKED_UNTIL,time.time()+wait_seconds)
-            REST_BLOCK_STATUS=r.status_code
-            REST_BLOCK_REASON=reason
-            REST_BLOCKED_AT=int(time.time()*1000)
-            REST_LAST_ENDPOINT=endpoint
-            REST_LAST_STATUS=r.status_code
-            REST_LAST_REQUEST_AT=int(time.time()*1000)
-        with REQUEST_LOCK:
-            RATE_LIMIT_UNTIL=max(RATE_LIMIT_UNTIL,time.monotonic()+wait_seconds)
-            NEXT_REQUEST_AT=max(NEXT_REQUEST_AT,RATE_LIMIT_UNTIL)
-        raise BinanceRestBlocked(
-            f"{reason}. All scanner REST requests are paused for at least {wait_seconds}s; "
-            "no automatic retries will be sent."
-        )
-    with REST_CIRCUIT_LOCK:
-        REST_LAST_ENDPOINT=endpoint
-        REST_LAST_STATUS=r.status_code
-        REST_LAST_REQUEST_AT=int(time.time()*1000)
-    r.raise_for_status()
-    data=r.json()
-    if cache_ttl>0:
+                    _assert_rest_available()
+                    _reserve_global_request_slot(interval)
+                    _assert_rest_available()
+                    response = SESSION.get(url, params=params, timeout=timeout)
+                    elapsed_ms = (time.monotonic() - send_started) * 1000
+                    with REQUEST_LOCK:
+                        LAST_WEIGHT_HEADERS = {
+                            k: v for k, v in response.headers.items()
+                            if k.lower().startswith("x-mbx-used-weight")
+                        }
+                        for header, value in LAST_WEIGHT_HEADERS.items():
+                            if header.lower().endswith("1m"):
+                                try:
+                                    if int(value) >= 1800:
+                                        RATE_LIMIT_UNTIL = max(RATE_LIMIT_UNTIL, time.monotonic() + 60)
+                                        NEXT_REQUEST_AT = max(NEXT_REQUEST_AT, RATE_LIMIT_UNTIL)
+                                        _persist_scheduler_pause(int((time.time() + 60) * 1000))
+                                except (TypeError, ValueError):
+                                    pass
+
+                    if response.status_code in (403, 418, 429):
+                        detail = ""
+                        try:
+                            payload = response.json()
+                            detail = str(payload.get("msg") or payload.get("message") or "")
+                        except Exception:
+                            detail = (response.text or "")[:300]
+
+                        banned_match = re.search(r"banned\s+until\s+(\d{13})", detail, re.I)
+                        if response.status_code == 418 and banned_match:
+                            wait_seconds = max(1, int(int(banned_match.group(1)) / 1000 - time.time()))
+                        else:
+                            retry_after = response.headers.get("Retry-After")
+                            wait_seconds = 900 if response.status_code in (403, 418) else 60
+                            if retry_after:
+                                try:
+                                    wait_seconds = max(1, int(float(retry_after)))
+                                except (TypeError, ValueError):
+                                    try:
+                                        retry_at = parsedate_to_datetime(retry_after).timestamp()
+                                        wait_seconds = max(1, int(retry_at - time.time()))
+                                    except Exception:
+                                        pass
+
+                        kind = ("WAF BLOCK (403)" if response.status_code == 403
+                                else "IP BAN (418)" if response.status_code == 418
+                                else "RATE LIMIT (429)")
+                        reason = f"Binance {kind}: {detail}".strip()
+                        with REST_CIRCUIT_LOCK:
+                            REST_BLOCKED_UNTIL = max(REST_BLOCKED_UNTIL, time.time() + wait_seconds)
+                            REST_BLOCK_STATUS = response.status_code
+                            REST_BLOCK_REASON = reason
+                            REST_BLOCKED_AT = int(time.time() * 1000)
+                            REST_LAST_ENDPOINT = endpoint
+                            REST_LAST_STATUS = response.status_code
+                            REST_LAST_REQUEST_AT = int(time.time() * 1000)
+                            _persist_rest_block()
+                        with REQUEST_LOCK:
+                            RATE_LIMIT_UNTIL = max(RATE_LIMIT_UNTIL, time.monotonic() + wait_seconds)
+                            NEXT_REQUEST_AT = max(NEXT_REQUEST_AT, RATE_LIMIT_UNTIL)
+                        _audit_request(endpoint, response.status_code, elapsed_ms, LAST_WEIGHT_HEADERS,
+                                       response.text[:180] if response.text else None, params, weight)
+                        blocked_error = BinanceRestBlocked(
+                            f"{reason}. All scanner REST requests are paused for at least {wait_seconds}s; "
+                            "no automatic retries will be sent."
+                        )
+                    else:
+                        with REST_CIRCUIT_LOCK:
+                            REST_LAST_ENDPOINT = endpoint
+                            REST_LAST_STATUS = response.status_code
+                            REST_LAST_REQUEST_AT = int(time.time() * 1000)
+                        _audit_request(endpoint, response.status_code, elapsed_ms, LAST_WEIGHT_HEADERS,
+                                       request_params=params, estimated_weight=weight)
+                finally:
+                    fcntl.flock(send_lock_file.fileno(), fcntl.LOCK_UN)
+    except requests.RequestException as exc:
+        _audit_request(endpoint, "NETWORK_ERROR", (time.monotonic() - send_started) * 1000,
+                       error=exc, request_params=params, estimated_weight=weight)
+        raise
+
+    if blocked_error is not None:
+        raise blocked_error
+    response.raise_for_status()
+    data = response.json()
+    if cache_ttl > 0:
         with HTTP_CACHE_LOCK:
-            if len(HTTP_CACHE)>HTTP_CACHE_MAX: HTTP_CACHE.clear()
-            HTTP_CACHE[key]=(time.monotonic(),data)
+            if len(HTTP_CACHE) > HTTP_CACHE_MAX:
+                HTTP_CACHE.clear()
+            HTTP_CACHE[key] = (time.monotonic(), data)
     return data
 
 def universe(mode: str, quote: str):
@@ -201,19 +477,18 @@ def universe(mode: str, quote: str):
     key = (mode, quote); now = time.time()
     with CACHE_LOCK:
         hit = CACHE.get(key)
-        if hit and now-hit[0] < 1800: return list(hit[1])
+        if hit and now-hit[0] < 21600: return list(hit[1])
     if quote == "ALL":
         assets = ("USDT","USDC","USD") if mode == "Spot" else ("USDT","USDC")
         pairs = sorted(set(sym for asset in assets for sym in universe(mode,asset)))
     elif mode == "Spot":
-        data = get_json(SPOT + "/api/v3/exchangeInfo", cache_ttl=1800)
+        data = get_json(SPOT + "/api/v3/exchangeInfo", cache_ttl=21600)
         pairs = [x["symbol"] for x in data.get("symbols", [])
                  if x.get("status") == "TRADING" and x.get("quoteAsset") == quote
                  and x.get("isSpotTradingAllowed", True)
-                 and (not x.get("permissions") or "SPOT" in x.get("permissions", []))
                  and not any(x.get("baseAsset","").endswith(s) for s in ("UP","DOWN","BULL","BEAR"))]
     else:
-        data = get_json(FUT + "/fapi/v1/exchangeInfo", cache_ttl=1800)
+        data = get_json(FUT + "/fapi/v1/exchangeInfo", cache_ttl=21600)
         pairs = [x["symbol"] for x in data.get("symbols", [])
                  if x.get("status") == "TRADING" and x.get("contractType") == "PERPETUAL"
                  and x.get("quoteAsset") == quote]
@@ -224,14 +499,14 @@ def universe(mode: str, quote: str):
 def snapshot(mode: str):
     base = FUT if mode == "Futures" else SPOT
     path = "/fapi/v1" if mode == "Futures" else "/api/v3"
-    tick = get_json(base + path + "/ticker/24hr", cache_ttl=15)
-    book = get_json(base + path + "/ticker/bookTicker", cache_ttl=15)
+    tick = get_json(base + path + "/ticker/24hr", cache_ttl=60)
+    book = get_json(base + path + "/ticker/bookTicker", cache_ttl=60)
     ticks = {x["symbol"]: x for x in tick}
     books = {x["symbol"]: x for x in book}
     premiums = {}
     if mode == "Futures":
         try:
-            premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex", cache_ttl=15)}
+            premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex", cache_ttl=60)}
         except BinanceRestBlocked:
             raise
         except Exception:
@@ -263,6 +538,21 @@ def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_res
     if len(f) < 50: return None
     c = f.close
     for n in (9,20,50): f[f"ema{n}"] = c.ewm(span=n, adjust=False).mean()
+    # Professional technical-analysis context derived from public OHLCV (not order-book/footprint data).
+    e12=c.ewm(span=12,adjust=False).mean(); e26=c.ewm(span=26,adjust=False).mean()
+    f["macd"]=e12-e26; f["macd_signal"]=f["macd"].ewm(span=9,adjust=False).mean(); f["macd_hist"]=f["macd"]-f["macd_signal"]
+    bb_mid=c.rolling(20).mean(); bb_sd=c.rolling(20).std()
+    f["bb_mid"]=bb_mid; f["bb_upper"]=bb_mid+2*bb_sd; f["bb_lower"]=bb_mid-2*bb_sd
+    f["bb_width_pct"]=(f["bb_upper"]-f["bb_lower"])/bb_mid.replace(0,np.nan)*100
+    lo14=f.low.rolling(14).min(); hi14=f.high.rolling(14).max()
+    f["stoch_k"]=(c-lo14)/(hi14-lo14).replace(0,np.nan)*100; f["stoch_d"]=f["stoch_k"].rolling(3).mean()
+    typical=(f.high+f.low+c)/3; raw_money=typical*f.volume; flow=typical.diff()
+    positive=raw_money.where(flow>0,0).rolling(14).sum(); negative=raw_money.where(flow<0,0).rolling(14).sum()
+    f["mfi"]=100-100/(1+positive/negative.replace(0,np.nan))
+    f["obv"]=(np.sign(c.diff()).fillna(0)*f.volume).cumsum()
+    mf_multiplier=((2*c-f.high-f.low)/(f.high-f.low).replace(0,np.nan)).fillna(0)
+    f["cmf20"]=(mf_multiplier*f.volume).rolling(20).sum()/f.volume.rolling(20).sum().replace(0,np.nan)
+    f["donchian_high"]=f.high.rolling(20).max().shift(1); f["donchian_low"]=f.low.rolling(20).min().shift(1)
     d = c.diff(); up=d.clip(lower=0).ewm(alpha=1/14,adjust=False).mean()
     dn=(-d.clip(upper=0)).ewm(alpha=1/14,adjust=False).mean()
     f["rsi"] = 100-100/(1+up/dn.replace(0,np.nan))
@@ -298,6 +588,16 @@ def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_res
     return f
 
 def clip(v): return max(0, min(25, float(v)))
+
+
+def normalize_strategy_score(active_scores):
+    """Normalize top-three playbook confluence so score scale is selection-count invariant."""
+    values=[float(v) for v in active_scores if float(v)>0][:3]
+    if not values:
+        return 0
+    weights=[0.70,0.20,0.10][:len(values)]
+    return round((sum(w*v for w,v in zip(weights,values))/sum(weights))/25*100)
+
 
 def score_side(f: pd.DataFrame, side: str):
     c, p = f.iloc[-1], f.iloc[-2]
@@ -372,12 +672,14 @@ def score_side(f: pd.DataFrame, side: str):
     directional = c.close > c.open if long else c.close < c.open
     range_expansion_pts = (12 if compressed and expansion and directional else 0) + (8 if vol >= 1.5 else 0) + (5 if trend else 0)
 
+    # Directionally correct failed-breakout/reclaim: bullish failed breakdown for LONG,
+    # bearish failed breakout for SHORT. The prior implementation scored the opposite.
     failed = bool(
-        ((f.high.iloc[-5:-1] > f.prior_hi.iloc[-5:-1]) & (f.close.iloc[-5:-1] < f.prior_hi.iloc[-5:-1])).any()
-        if long else
         ((f.low.iloc[-5:-1] < f.prior_lo.iloc[-5:-1]) & (f.close.iloc[-5:-1] > f.prior_lo.iloc[-5:-1])).any()
+        if long else
+        ((f.high.iloc[-5:-1] > f.prior_hi.iloc[-5:-1]) & (f.close.iloc[-5:-1] < f.prior_hi.iloc[-5:-1])).any()
     )
-    failed_breakout_pts = (15 if failed else 0) + (5 if (c.close < c.open if long else c.close > c.open) else 0) + (5 if vol >= 1.1 else 0)
+    failed_breakout_pts = (15 if failed else 0) + (5 if (c.close > c.open if long else c.close < c.open) else 0) + (5 if vol >= 1.1 else 0)
 
     ema_cont = bool(c.close > c.ema20 > c.ema50 and c.ema20 > p.ema20 and 48 <= rsi <= 70) if long else bool(c.close < c.ema20 < c.ema50 and c.ema20 < p.ema20 and 30 <= rsi <= 52)
     ema_continuation_pts = 25 if ema_cont else 0
@@ -396,11 +698,17 @@ def score_side(f: pd.DataFrame, side: str):
     avwap=float(avwap_low) if long and pd.notna(avwap_low) else float(avwap_high) if pd.notna(avwap_high) else np.nan
     anchored_vwap_pts=((15 if ((c.low<=avwap*1.003 and c.close>avwap) if long else (c.high>=avwap*.997 and c.close<avwap)) else 0)+(5 if trend else 0)+(5 if vol>=1.1 else 0)) if np.isfinite(avwap) else 0
 
-    # Opening-range proxy: first 30 minutes of UTC day, only used after the range has formed.
+    # True 30-minute UTC opening range: scale the number of bars to the chart interval.
+    # Disable on daily/weekly candles, where an intraday opening range is not meaningful.
     utc_day=pd.to_datetime(f.time,unit="ms",utc=True).dt.floor("D")
-    same=utc_day==utc_day.iloc[-1]
-    day_rows=f.loc[same]
-    opening=day_rows.iloc[:30] if len(day_rows)>=30 else day_rows.iloc[:0]
+    day_rows=f.loc[utc_day==utc_day.iloc[-1]]
+    tf_ms={"1m":60_000,"3m":180_000,"5m":300_000,"15m":900_000,"30m":1_800_000,
+           "1h":3_600_000,"2h":7_200_000,"4h":14_400_000,"1d":86_400_000,"1w":604_800_000}
+    interval_ms=int(f.time.iloc[-1]-f.time.iloc[-2]) if len(f)>1 else 60_000
+    opening_bars=max(1,int(np.ceil(1_800_000/max(interval_ms,1))))
+    day_start=int(pd.Timestamp(utc_day.iloc[-1]).timestamp()*1000)
+    range_formed=(interval_ms<86_400_000 and int(f.time.iloc[-1])>=day_start+1_800_000 and len(day_rows)>=opening_bars)
+    opening=day_rows.iloc[:opening_bars] if range_formed else day_rows.iloc[:0]
     or_high=float(opening.high.max()) if len(opening) else np.nan
     or_low=float(opening.low.min()) if len(opening) else np.nan
     opening_breakout_pts=(15 if np.isfinite(or_high) and ((c.close>or_high and long) or (c.close<or_low and not long)) else 0)+(5 if vol>=1.25 else 0)+(5 if trend else 0)
@@ -424,6 +732,19 @@ def score_side(f: pd.DataFrame, side: str):
     volume_climax_reversal_pts=(15 if climax else 0)+(5 if (c.close>c.ema20 if long else c.close<c.ema20) else 0)+(5 if pd.notna(c.adx) and c.adx<25 else 0)
 
     relative_volume_trend_pts=(10 if vol>=1.5 else 0)+(5 if trend else 0)+(5 if (c.close>c.vwap if long else c.close<c.vwap) else 0)+(5 if pd.notna(c.adx) and c.adx>=18 else 0)
+    macd=float(c.get("macd",0)) if pd.notna(c.get("macd",0)) else 0.0
+    macd_signal=float(c.get("macd_signal",0)) if pd.notna(c.get("macd_signal",0)) else 0.0
+    macd_hist=float(c.get("macd_hist",0)) if pd.notna(c.get("macd_hist",0)) else 0.0
+    prior_macd_hist=float(p.get("macd_hist",0)) if pd.notna(p.get("macd_hist",0)) else 0.0
+    mfi=float(c.get("mfi",50)) if pd.notna(c.get("mfi",50)) else 50.0
+    cmf=float(c.get("cmf20",0)) if pd.notna(c.get("cmf20",0)) else 0.0
+    obv_now=float(c.get("obv",0)) if pd.notna(c.get("obv",0)) else 0.0
+    obv_prior=float(f.obv.iloc[-6]) if "obv" in f.columns and pd.notna(f.obv.iloc[-6]) else obv_now
+    donch_high=c.get("donchian_high",np.nan); donch_low=c.get("donchian_low",np.nan)
+    macd_momentum_pts=(15 if ((macd>macd_signal and macd_hist>0) if long else (macd<macd_signal and macd_hist<0)) else 0)+(5 if (macd_hist>prior_macd_hist if long else macd_hist<prior_macd_hist) else 0)+(5 if trend else 0)
+    money_flow_confirmation_pts=(10 if ((mfi>=55 and cmf>0) if long else (mfi<=45 and cmf<0)) else 0)+(8 if ((obv_now>obv_prior if long else obv_now<obv_prior)) else 0)+(7 if (c.close>c.vwap if long else c.close<c.vwap) else 0)
+    donchian_breakout_pts=(15 if ((pd.notna(donch_high) and c.close>donch_high) if long else (pd.notna(donch_low) and c.close<donch_low)) else 0)+(5 if vol>=1.25 else 0)+(5 if trend else 0)
+    trend_strength_adx_pts=(10 if pd.notna(c.adx) and c.adx>=20 else 0)+(8 if trend else 0)+(7 if (c.ema20>p.ema20 if long else c.ema20<p.ema20) else 0)
 
     # Turtle Soup: sweep a prior 20-bar extreme and close back inside it.
     turtle_soup = bool((c.low < c.prior_lo and c.close > c.prior_lo and c.close > c.open) if long else (c.high > c.prior_hi and c.close < c.prior_hi and c.close < c.open))
@@ -468,6 +789,10 @@ def score_side(f: pd.DataFrame, side: str):
     absorption_exhaustion_pts=(15 if absorption else 0)+(5 if (c.close>c.ema20 if long else c.close<c.ema20) else 0)+(5 if pd.notna(c.adx) and c.adx<30 else 0)
 
     return {
+        "macd_momentum": clip(macd_momentum_pts),
+        "money_flow_confirmation": clip(money_flow_confirmation_pts),
+        "donchian_breakout": clip(donchian_breakout_pts),
+        "trend_strength_adx": clip(trend_strength_adx_pts),
         "trend_pullback": clip(trend_pts),
         "vwap_reclaim": clip(vwap_pts),
         "breakout_volume": clip(breakout_pts),
@@ -500,6 +825,84 @@ def score_side(f: pd.DataFrame, side: str):
         "absorption_exhaustion": clip(absorption_exhaustion_pts),
     }
 
+def entry_trigger(f: pd.DataFrame, side: str, strategy: str):
+    """Require a strategy-specific closed-candle trigger before a score becomes actionable."""
+    c, p = f.iloc[-1], f.iloc[-2]
+    long = side in ("BUY", "LONG")
+    bullish = bool(c.close > c.open)
+    bearish = bool(c.close < c.open)
+    directional = bullish if long else bearish
+    vol = float(c.volx) if pd.notna(c.volx) else 0.0
+    close_above = bool(c.close > c.ema9 > c.ema20) if long else bool(c.close < c.ema9 < c.ema20)
+    vwap_reclaim = bool(p.close <= p.vwap and c.close > c.vwap and bullish) if long else bool(p.close >= p.vwap and c.close < c.vwap and bearish)
+    ema_pullback = bool(c.low <= c.ema20 * 1.004 and c.close > c.ema20 and bullish) if long else bool(c.high >= c.ema20 * .996 and c.close < c.ema20 and bearish)
+    breakout = bool(c.close > c.prior_hi and vol >= 1.15 and bullish) if long else bool(c.close < c.prior_lo and vol >= 1.15 and bearish)
+    sweep_reclaim = bool(c.low < c.prior_lo and c.close > c.prior_lo and bullish) if long else bool(c.high > c.prior_hi and c.close < c.prior_hi and bearish)
+    failed_reclaim = bool(((f.low.iloc[-5:-1] < f.prior_lo.iloc[-5:-1]) & (f.close.iloc[-5:-1] > f.prior_lo.iloc[-5:-1])).any()) if long else bool(((f.high.iloc[-5:-1] > f.prior_hi.iloc[-5:-1]) & (f.close.iloc[-5:-1] < f.prior_hi.iloc[-5:-1])).any())
+    if strategy in ("breakout_volume", "donchian_breakout", "range_expansion"):
+        return (breakout, "confirmed_breakout" if breakout else None)
+    if strategy == "opening_range_breakout":
+        day=pd.to_datetime(f.time,unit="ms",utc=True).dt.floor("D")
+        day_rows=f.loc[day==day.iloc[-1]]
+        interval_ms=max(1,int(f.time.iloc[-1]-f.time.iloc[-2]))
+        bars=max(1,int(np.ceil(1_800_000/interval_ms)))
+        day_start=int(pd.Timestamp(day.iloc[-1]).timestamp()*1000)
+        formed=interval_ms<86_400_000 and int(f.time.iloc[-1])>=day_start+1_800_000 and len(day_rows)>=bars
+        opening=day_rows.iloc[:bars] if formed else day_rows.iloc[:0]
+        level=float(opening.high.max()) if long and len(opening) else float(opening.low.min()) if len(opening) else np.nan
+        ok=bool(np.isfinite(level) and (c.close>level if long else c.close<level) and directional and vol>=1.15)
+        return (ok, "30m_opening_range_breakout" if ok else None)
+    if strategy == "bollinger_squeeze":
+        width=4*f.close.rolling(20).std()/f.close.rolling(20).mean().replace(0,np.nan)
+        threshold=width.rolling(50).quantile(.2).iloc[-2] if len(width)>=51 else np.nan
+        squeeze=bool(pd.notna(threshold) and width.iloc[-2]<=threshold)
+        upper=f.close.rolling(20).mean().iloc[-1]+2*f.close.rolling(20).std().iloc[-1]
+        lower=f.close.rolling(20).mean().iloc[-1]-2*f.close.rolling(20).std().iloc[-1]
+        ok=bool(squeeze and (c.close>upper if long else c.close<lower) and directional and vol>=1.15)
+        return (ok, "bollinger_squeeze_expansion" if ok else None)
+    if strategy == "breakout_retest":
+        level=float(c.prior_hi) if long else float(c.prior_lo)
+        recent=f.iloc[-4:-1]
+        broke=bool((recent.close>level).any()) if long else bool((recent.close<level).any())
+        held=bool(c.low<=level*1.003 and c.close>level) if long else bool(c.high>=level*.997 and c.close<level)
+        ok=broke and held and directional and vol>=1.0
+        return (ok, "breakout_retest_held" if ok else None)
+    if strategy in ("trend_pullback", "vwap_reclaim", "vwap_pullback", "ema_continuation",
+                    "anchored_vwap", "rsi_reset_continuation", "support_rejection", "fib_retest"):
+        ok = ema_pullback or vwap_reclaim
+        if strategy=="support_rejection":
+            ok=bool(c.low<=c.prior_lo*1.004 and c.close>c.prior_lo and bullish) if long else bool(c.high>=c.prior_hi*.996 and c.close<c.prior_hi and bearish)
+        elif strategy=="anchored_vwap":
+            anchor=c.get("avwap_swing_low",np.nan) if long else c.get("avwap_swing_high",np.nan)
+            ok=bool(pd.notna(anchor) and (c.low<=anchor*1.003 and c.close>anchor and bullish if long else c.high>=anchor*.997 and c.close<anchor and bearish))
+        elif strategy=="fib_retest":
+            prior=f.iloc[-51:-1]
+            hi=float(prior.high.max()); lo=float(prior.low.min()); span=max(hi-lo,1e-12)
+            levels=[hi-span*x for x in (.382,.5,.618)] if long else [lo+span*x for x in (.382,.5,.618)]
+            ok=min(abs(float(c.close)-x) for x in levels)<=.35*float(c.atr) and directional and close_above
+        return (ok, "confirmed_pullback_or_reclaim" if ok else None)
+    if strategy in ("liquidity_fvg", "turtle_soup", "equal_level_sweep", "breaker_block",
+                    "mitigation_block", "premium_discount", "absorption_exhaustion", "cvd_divergence"):
+        structure = bool(c.close > p.swing_hi and bullish) if long else bool(c.close < p.swing_lo and bearish)
+        ok = sweep_reclaim or (structure and vol >= 1.0)
+        return (ok, "liquidity_reclaim_or_structure_shift" if ok else None)
+    if strategy == "failed_breakout":
+        return (failed_reclaim and directional, "failed_breakout_reclaim" if failed_reclaim and directional else None)
+    if strategy == "range_reversion":
+        mid=f.close.rolling(20).mean().iloc[-1]; sd=f.close.rolling(20).std().iloc[-1]
+        lower, upper=mid-2*sd, mid+2*sd
+        ok=bool(c.low<=lower and c.close>lower and bullish) if long else bool(c.high>=upper and c.close<upper and bearish)
+        return (ok, "range_edge_rejection" if ok else None)
+    if strategy in ("oi_price_confirmation", "oi_acceleration", "oi_flush_reversal", "funding_extreme_reversal"):
+        ok=directional and close_above and vol >= 1.0
+        return (bool(ok), "derivatives_confirmed_reversal_or_continuation" if ok else None)
+    # Momentum/flow/ADX playbooks still require directional price confirmation.
+    flow=float(c.buyratio) if pd.notna(c.buyratio) else .5
+    flow_ok=flow >= .50 if long else flow <= .50
+    ok=directional and close_above and flow_ok and vol >= 1.0
+    return (bool(ok), "directional_momentum_confirmation" if ok else None)
+
+
 def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strategies: list[str],
               tick: dict, book: dict, premium: dict, capital: float, risk_pct: float, leverage: int, min_score: int, oi_change: float | None = None, allow_rest: bool = True, include_forming: bool = False):
     # Always calculate the requested frame and the 1h/4h change fields.
@@ -520,12 +923,27 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
     mark=float(premium.get("markPrice",price) or price) if premium else price
     index=float(premium.get("indexPrice",mark) or mark) if premium else mark
     basis=(mark/index-1)*100 if index else None
+    micro={}
+    try:
+        import microstructure_streams
+        micro=microstructure_streams.snapshot(mode,symbol)
+    except Exception:
+        micro={}
     out=[]
     for tf in [x for x in timeframes if x != "1s"]:
         f=frames.get(tf)
         if f is None or len(f)<50: continue
-        last=f.iloc[-1]; entry=float(last.close); atr=max(float(last.atr),entry*.0005)
+        last=f.iloc[-1]
+        # Use executable-side top-of-book as the entry estimate; candle close remains
+        # the signal reference. This avoids presenting a stale candle close as a fill.
+        try:
+            bid=float(book.get("bidPrice",0)); ask=float(book.get("askPrice",0))
+        except (TypeError,ValueError):
+            bid=ask=0.0
+        signal_close=float(last.close)
         for side in sides:
+            entry=(ask if side in ("BUY","LONG") and ask>0 else bid if side in ("SELL","SHORT") and bid>0 else signal_close)
+            atr=max(float(last.atr),entry*.0005)
             parts=score_side(f,side)
             if mode=="Futures":
                 candle_move=(float(last.close)/float(f.iloc[-2].close)-1)*100 if float(f.iloc[-2].close) else 0
@@ -537,7 +955,8 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 oi_flush=oi_change is not None and oi_change<=-1.0 and ((candle_move>0 and side=="LONG") or (candle_move<0 and side=="SHORT"))
                 parts["oi_acceleration"]=25.0 if oi_accel else 0.0
                 parts["oi_flush_reversal"]=25.0 if oi_flush else 0.0
-            selected=[k for k in strategies if k in STRATEGIES]
+            # Deterministic strategy ordering makes tie-breaks reproducible across restarts.
+            selected=sorted({k for k in strategies if k in STRATEGIES})
             if not selected: continue
             # Score the best active playbook first; other selected playbooks add
             # confluence only when they independently produce evidence. This avoids
@@ -546,22 +965,28 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             best=active_scores[0] if active_scores else 0.0
             second=active_scores[1] if len(active_scores)>1 else 0.0
             third=active_scores[2] if len(active_scores)>2 else 0.0
-            score=round((0.70*best+0.20*second+0.10*third)/25*100)
-            # Multi-timeframe agreement adds a modest confluence adjustment, not a strategy label.
-            higher=[frames[x].iloc[-1] for x in ("15m","1h","4h") if x in frames and x != tf and frames[x] is not None]
+            # Multi-timeframe agreement is a small, separate adjustment.
+            higher=[frames[x].iloc[-1] for x in ("15m","1h","4h","1d","1w") if x in frames and x != tf and frames[x] is not None]
+            mtf_adjustment=0
             if higher:
                 agree=sum((r.close>r.ema20 if side in ("BUY","LONG") else r.close<r.ema20) for r in higher)
-                score=max(0,min(100,score + round((agree/len(higher)-.5)*10)))
+                mtf_adjustment=round((agree/len(higher)-.5)*10)
+            score=max(0,min(100,normalize_strategy_score(active_scores)+mtf_adjustment))
             swing_stop=float(f.low.iloc[-6:].min())-.1*atr if side in ("BUY","LONG") else float(f.high.iloc[-6:].max())+.1*atr
-            structure_dist=abs(entry-swing_stop)
+            structure_dist=max(0.0,entry-swing_stop) if side in ("BUY","LONG") else max(0.0,swing_stop-entry)
             dist=max(1.35*atr,structure_dist,entry*.0008)
             d=1 if side in ("BUY","LONG") else -1
             stop=entry-d*dist; tp1=entry+d*dist*2; tp2=entry+d*dist*4
-            risk_cash=max(0,capital*risk_pct/100)
-            qty=risk_cash/dist if dist>0 else 0
+            risk_cap=max(0.0,capital*risk_pct/100)
+            qty=risk_cap/dist if dist>0 else 0.0
             max_notional=capital*(leverage if mode=="Futures" else 1)
-            qty=min(qty,max_notional/entry if entry else 0)
+            qty=min(qty,max_notional/entry if entry else 0.0)
             notional=qty*entry
+            actual_risk=qty*dist
+            sizing_applicable=not (mode=="Spot" and side=="SELL")
+            if not sizing_applicable:
+                qty=None; notional=None; actual_risk=None
+                stop=None; tp1=None; tp2=None
             components={k:round(parts[k],1) for k in selected}
             # A minimum liquidity and spread penalty prevents thin markets ranking too highly.
             liquidity_penalty=0
@@ -571,31 +996,89 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             elif spread>30: liquidity_penalty+=15
             elif spread>15: liquidity_penalty+=7
             score=max(0,min(100,score-liquidity_penalty))
+            trigger_options=[]
+            for strategy in selected:
+                is_triggered,reason=entry_trigger(f,side,strategy)
+                if is_triggered and float(parts.get(strategy,0))>0:
+                    trigger_options.append((float(parts.get(strategy,0)),strategy,reason))
+            if trigger_options:
+                _,best_strategy,trigger_reason=max(trigger_options,key=lambda x:(x[0],x[1]))
+                triggered=True
+            else:
+                best_strategy=max(selected,key=lambda k:(float(parts.get(k,0)),k))
+                triggered=False
+                trigger_reason=None
+            if triggered:
+                supporting=sorted((float(parts[k]) for k in selected if k!=best_strategy and float(parts.get(k,0))>0),reverse=True)[:2]
+                score=max(0,min(100,normalize_strategy_score([float(parts[best_strategy]),*supporting])+mtf_adjustment-liquidity_penalty))
+            qualified=bool(score>=min_score and triggered)
+            setup_state="QUALIFIED" if qualified else "TRIGGERED_LOW_SCORE" if triggered else "ARMED" if score>=max(45,min_score-10) else "WATCH"
+            micro_adjustment=0
+            if micro.get("status")=="ok" and int(micro.get("depth_age_ms",999999))<=10000:
+                imb=float(micro.get("book",{}).get("weighted_imbalance_pct",0) or 0)
+                prof=micro.get("volume_profile_15m",{}) or {}
+                # Do not treat a short post-subscription sample as a complete 15m delta.
+                delta_usable=(int(prof.get("trades",0) or 0)>=20 and float(prof.get("observed_window_pct",0) or 0)>=50)
+                delta_pct=float(prof.get("delta_pct",0) or 0) if delta_usable else 0.0
+                if side in ("BUY","LONG"):
+                    micro_adjustment += 2 if imb>=15 else -2 if imb<=-20 else 0
+                    if delta_usable: micro_adjustment += 2 if delta_pct>=8 else -2 if delta_pct<=-12 else 0
+                else:
+                    micro_adjustment += 2 if imb<=-15 else -2 if imb>=20 else 0
+                    if delta_usable: micro_adjustment += 2 if delta_pct<=-8 else -2 if delta_pct>=12 else 0
+                if mode=="Futures":
+                    liq=micro.get("liquidations_15m") or {}
+                    liq_buy=float(liq.get("buy_side_notional",0) or 0)
+                    liq_sell=float(liq.get("sell_side_notional",0) or 0)
+                    if liq.get("sample_complete") and not liq.get("buffer_capped"):
+                        if side=="LONG" and liq_sell>liq_buy*1.5 and liq_sell>0: micro_adjustment+=1
+                        if side=="SHORT" and liq_buy>liq_sell*1.5 and liq_buy>0: micro_adjustment+=1
+            score=max(0,min(100,score+micro_adjustment))
+            qualified=bool(score>=min_score and triggered)
+            setup_state="QUALIFIED" if qualified else "TRIGGERED_LOW_SCORE" if triggered else "ARMED" if score>=max(45,min_score-10) else "WATCH"
             out.append({
                 "mode":mode,"quote_asset":quote,"symbol":symbol,"timeframe":tf,"side":side,
-                "score":score,"components":components,"qualified":score>=min_score,
-                "status":"BUY" if mode=="Spot" and side=="BUY" and score>=min_score else "SELL" if mode=="Spot" and side=="SELL" and score>=min_score else "LONG" if mode=="Futures" and side=="LONG" and score>=min_score else "SHORT" if mode=="Futures" and side=="SHORT" and score>=min_score else "WATCH",
+                "score":score,"components":components,"qualified":qualified,
+                "status":"BUY" if mode=="Spot" and side=="BUY" and qualified else "SELL" if mode=="Spot" and side=="SELL" and qualified else "LONG" if mode=="Futures" and side=="LONG" and qualified else "SHORT" if mode=="Futures" and side=="SHORT" and qualified else "WATCH",
+                "setup_state":setup_state,"setup_triggered":triggered,"trigger_reason":trigger_reason,
+                "best_strategy":best_strategy,"microstructure_adjustment":micro_adjustment,
+                "microstructure":micro if micro.get("status")=="ok" else None,
                 "execution_supported": True,"signal_note":"Bearish Spot SELL/exit signal; it does not open a short position." if mode=="Spot" and side=="SELL" else None,
-                "price":price,"entry":entry,"stop":stop,"target1":tp1,"target2":tp2,
-                "qty_est":qty,"notional_est":notional,"risk_usdt":risk_cash,
+                "price":price,"signal_close":signal_close,"entry":entry,"entry_vs_signal_close_pct":((entry/signal_close-1)*100) if signal_close else None,"stop":stop,"target1":tp1,"target2":tp2,
+                "qty_est":qty,"notional_est":notional,"risk_usdt":actual_risk,"risk_cap_usdt":risk_cap,
+                "sizing_applicable":sizing_applicable,
+                "position_action":"EXIT_OR_AVOID_ONLY" if mode=="Spot" and side=="SELL" else "HYPOTHETICAL_POSITION_SIZE",
                 "margin_est":notional/leverage if mode=="Futures" and leverage else notional,
+                "margin_estimate_note":"Initial-margin approximation only; maintenance tiers, fees and actual liquidation price are not modeled." if mode=="Futures" else None,
+                "liquidation_price_estimate":None,
                 "leverage":leverage if mode=="Futures" else 1,
                 "change_1h_pct":(float(frames["1h"].iloc[-1].close)/float(frames["1h"].iloc[-2].close)-1)*100 if frames.get("1h") is not None else None,
                 "change_4h_pct":(float(frames["4h"].iloc[-1].close)/float(frames["4h"].iloc[-2].close)-1)*100 if frames.get("4h") is not None else None,
                 "change_24h_pct":ch24,"quote_volume_24h":qvol,"spread_bps":spread,
                 "funding_pct":premium_rate,"next_funding_time":premium.get("nextFundingTime") if premium else None,"mark_price":mark,"index_price":index,"basis_pct":basis,
-                "taker_buy_ratio":float(last.buyratio) if pd.notna(last.buyratio) else None,"rsi":float(last.rsi) if pd.notna(last.rsi) else None,"adx":float(last.adx) if pd.notna(last.adx) else None,"atr_pct":float(last.atr)/entry*100 if entry else None,
+                "taker_buy_ratio":float(last.buyratio) if pd.notna(last.buyratio) else None,"rsi":float(last.rsi) if pd.notna(last.rsi) else None,"adx":float(last.adx) if pd.notna(last.adx) else None,"atr_pct":float(last.atr)/entry*100 if entry else None,"indicators":{k:(float(last.get(k,np.nan)) if pd.notna(last.get(k,np.nan)) else None) for k in ("ema9","ema20","ema50","macd","macd_signal","macd_hist","bb_upper","bb_mid","bb_lower","bb_width_pct","stoch_k","stoch_d","mfi","obv","cmf20","donchian_high","donchian_low","vwap","atr","adx","rsi","cvd")},
                 "open_interest":None,"open_interest_notional":None,"oi_change_5m_pct":oi_change,"updated_at":int(time.time()*1000)
             })
     return out
 
 def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str], capital: float,
-             risk_pct: float, leverage: int, min_score: int, progress=None, cancel_check=None):
+             risk_pct: float, leverage: int, min_score: int, progress=None, cancel_check=None,
+             selected_symbols: list[str] | None = None):
     # Refuse immediately during a Binance restriction; do not discover symbols or schedule workers.
     health=rest_health()
     if health["blocked"]:
         raise BinanceRestBlocked(f"Binance REST blocked (HTTP {health['status']}); {health['retry_in_seconds']}s remain. WebSocket feeds may continue.")
     pairs=universe(mode,quote)
+    universe_count=len(pairs)
+    if selected_symbols is not None:
+        requested=list(dict.fromkeys(str(s).strip().upper() for s in selected_symbols if str(s).strip()))
+        invalid=sorted(set(requested).difference(pairs))
+        if invalid:
+            raise ValueError("Selected symbols are not active in the requested Binance market: "+", ".join(invalid[:10]))
+        if not requested:
+            raise ValueError("Select at least one active Binance pair, or choose all pairs.")
+        selected=set(requested)
+        pairs=[symbol for symbol in pairs if symbol in selected]
     ticks,books,premiums=snapshot(mode)
     # Prefer the live all-market WebSocket last price when the feed and symbol
     # update are fresh; REST 24h statistics and book snapshots remain available.
@@ -614,20 +1097,55 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     candidates=[s for s in pairs if s in ticks and s in books]
     with LIVE_CONTEXT_LOCK:
         LIVE_CONTEXT[mode] = {"quote":quote,"timeframes":list(timeframes),"strategies":list(strategies),"capital":capital,"risk_pct":risk_pct,"leverage":leverage,"min_score":min_score,"ticks":{s:dict(ticks[s]) for s in candidates},"books":{s:dict(books[s]) for s in candidates},"premiums":{s:dict(premiums.get(s,{}) or {}) for s in candidates},"oi_changes":{},"symbols":list(candidates)}
-    # Rank candle subscriptions by 24h quote volume. Full scan coverage remains;
-    # symbols outside the bounded WS subset use shared, rate-limited REST fallback.
+    # Rank candle subscriptions by 24h quote volume. Scan scoring below is limited to
+    # fresh candles in this bounded WebSocket subset; no per-symbol kline REST fallback.
+    stream_timeframes=list(dict.fromkeys(list(timeframes)+["1h","4h"]))
     try:
         import candle_streams
         priorities={s:float(ticks[s].get("quoteVolume",0) or 0) for s in candidates}
-        candle_streams.subscribe_universe(mode,candidates,timeframes,priorities)
+        candle_coverage=candle_streams.subscribe_universe(mode,candidates,stream_timeframes,priorities)
+        covered=set(candle_coverage or [])
+        candidates=[s for s in candidates if s in covered]
+        # Process the best liquidity first; preserve the stream coverage selection itself.
+        candidates.sort(key=lambda s:float(ticks[s].get("quoteVolume",0) or 0),reverse=True)
     except Exception:
-        pass
+        candidates=[]
+    with LIVE_CONTEXT_LOCK:
+        if mode in LIVE_CONTEXT:
+            LIVE_CONTEXT[mode]["symbols"]=list(candidates)
+            LIVE_CONTEXT[mode]["ticks"]={s:dict(ticks[s]) for s in candidates}
+            LIVE_CONTEXT[mode]["books"]={s:dict(books[s]) for s in candidates}
+            LIVE_CONTEXT[mode]["premiums"]={s:dict(premiums.get(s,{}) or {}) for s in candidates}
     results=[]
+    # Open-interest history is REST-only. Restrict it to the 24 most liquid
+    # Futures candidates; the rest of the scan remains WebSocket-candle based.
+    oi_priority = set(sorted(candidates, key=lambda s: float(ticks[s].get("quoteVolume", 0) or 0), reverse=True)[:24])
     def work(sym):
         if cancel_check and cancel_check(): return []
         actual_quote=next((q for q in ("USDT","USDC","USD") if sym.endswith(q)),quote)
+        # Cold-start recovery: seed only the bounded WebSocket candle-coverage
+        # set, using the shared weighted REST controller. The circuit breaker,
+        # cache and global per-instance scheduler remain mandatory.
+        import candle_streams
+        base,path=(FUT,"/fapi/v1/klines") if mode=="Futures" else (SPOT,"/api/v3/klines")
+        for tf in stream_timeframes:
+            if cancel_check and cancel_check(): return []
+            if tf not in TIMEFRAMES: continue
+            cached=candle_streams.get_rows(mode,sym,tf)
+            if cached and len(cached)>=55 and candle_streams.is_fresh(mode,sym,tf):
+                continue
+            try:
+                history=get_json(base+path,{"symbol":sym,"interval":tf,"limit":100},cache_ttl=0)
+                if history and len(history)>=55:
+                    candle_streams.seed(mode,sym,tf,history)
+                    candle_streams.mark_seeded(mode,sym,tf)
+            except BinanceRestBlocked:
+                raise
+            except Exception:
+                # A failed timeframe remains unscored; never substitute stale data.
+                continue
         oi_change=None; oi_value=None
-        if mode=="Futures" and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal")):
+        if mode=="Futures" and sym in oi_priority and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal")):
             try:
                 oi=get_json(FUT+"/fapi/v1/openInterest",{"symbol":sym},cache_ttl=60)
                 oi_value=float(oi.get("openInterest",0))
@@ -636,46 +1154,72 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                     oi_change=(float(hist[-1]["sumOpenInterest"])/float(hist[-2]["sumOpenInterest"])-1)*100
             except BinanceRestBlocked:
                 raise
-            except BinanceRestBlocked:
-                raise
             except Exception:
                 pass
         with LIVE_CONTEXT_LOCK:
             if mode in LIVE_CONTEXT: LIVE_CONTEXT[mode]["oi_changes"][sym]=oi_change
-        rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score,oi_change)
+        # Normal scans are WebSocket-first: symbols/timeframes without fresh subscribed candles are skipped rather than triggering per-symbol REST klines.
+        rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score,oi_change,allow_rest=False)
         for row in rows:
             if mode=="Futures" and oi_value is not None:
                 row["open_interest"]=oi_value
                 row["open_interest_notional"]=oi_value*float(row["mark_price"] or row["price"])
         return rows
-    # Bounded workers + shared throttle; progress updates as every pair completes.
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        futures={pool.submit(work,s):s for s in candidates}
-        done=0
-        for future in as_completed(futures):
+    # Bounded rolling work queue + shared throttle. Do not enqueue the entire
+    # exchange universe: keep at most one small batch in memory, stop scheduling
+    # immediately on cancellation or a REST circuit-breaker trip, and let only
+    # the currently in-flight requests finish.
+    # Process one symbol at a time; the shared IP-weight scheduler remains the final guard.
+    worker_count=1
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        symbols_iter=iter(candidates)
+        pending={}
+        def submit_next():
             if cancel_check and cancel_check():
-                for pending in futures: pending.cancel()
-                break
+                return False
             try:
-                results.extend(future.result())
-            except BinanceRestBlocked as exc:
-                # One restriction opens the shared breaker. Cancel queued work immediately;
-                # in-flight workers recheck the breaker before sending another REST request.
-                results.append({"mode":mode,"symbol":futures[future],"error":str(exc)})
-                for pending in futures: pending.cancel()
-                if progress: progress(done,len(candidates),results)
+                symbol=next(symbols_iter)
+            except StopIteration:
+                return False
+            pending[pool.submit(work,symbol)]=symbol
+            return True
+        for _ in range(worker_count):
+            if not submit_next():
                 break
-            except Exception as exc:
-                results.append({"mode":mode,"symbol":futures[future],"error":str(exc)})
-            done+=1
-            if progress: progress(done,len(candidates),results)
+        done=0
+        rest_blocked=False
+        while pending:
             if cancel_check and cancel_check():
-                for pending in futures: pending.cancel()
+                for future in pending:
+                    future.cancel()
                 break
+            completed,_=wait(tuple(pending),return_when=FIRST_COMPLETED)
+            for future in completed:
+                symbol=pending.pop(future)
+                try:
+                    results.extend(future.result())
+                except BinanceRestBlocked as exc:
+                    results.append({"mode":mode,"symbol":symbol,"error":str(exc)})
+                    rest_blocked=True
+                    break
+                except Exception as exc:
+                    results.append({"mode":mode,"symbol":symbol,"error":str(exc)})
+                done+=1
+                if progress:
+                    progress(done,len(candidates),results)
+            if rest_blocked or (cancel_check and cancel_check()):
+                for future in pending:
+                    future.cancel()
+                break
+            # Refill only the slots that have actually completed. This avoids
+            # thousands of queued futures and prevents new work after a stop.
+            while len(pending)<worker_count and submit_next():
+                pass
     results.sort(key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)
     scan_error=next((x["error"] for x in results if x.get("error") and "Binance REST" in x["error"]),None)
-    return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"processed":done,
-            "signals":results,"error":scan_error,"generated_at":int(time.time()*1000)}
+    return {"mode":mode,"quote_asset":quote,"total_pairs":len(candidates),"universe_pairs":universe_count,
+            "selected_pairs":len(candidates),"requested_pairs":len(pairs),"candle_coverage_pairs":len(candidates),"discovered_pairs":universe_count,"processed":done,"signals":results,"error":scan_error,
+            "generated_at":int(time.time()*1000)}
 
 def live_prices(mode: str):
     base,path=(FUT,"/fapi/v1/ticker/price") if mode=="Futures" else (SPOT,"/api/v3/ticker/price")
@@ -725,8 +1269,12 @@ def live_recalculate(mode: str, max_symbols: int = 60):
                              premiums.get(symbol, {}), capital, risk_pct, leverage, min_score,
                              oi_change=oi_changes.get(symbol), allow_rest=False, include_forming=True)
             for row in rows:
+                # A forming candle may move back before close: never publish it as qualified.
+                row["qualified"] = False
+                row["status"] = "WATCH"
+                row["setup_state"] = "PROVISIONAL_INTRABAR"
                 row["signal_stage"] = "PROVISIONAL_INTRABAR"
-                row["signal_note"] = "Provisional live score using the forming candle; confirm at candle close."
+                row["signal_note"] = "Provisional live score using the forming candle; no qualified entry until candle close."
                 row["updated_at"] = stamp
             output.extend(rows)
         except Exception:
