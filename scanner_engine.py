@@ -829,11 +829,47 @@ def entry_trigger(f: pd.DataFrame, side: str, strategy: str):
     breakout = bool(c.close > c.prior_hi and vol >= 1.15 and bullish) if long else bool(c.close < c.prior_lo and vol >= 1.15 and bearish)
     sweep_reclaim = bool(c.low < c.prior_lo and c.close > c.prior_lo and bullish) if long else bool(c.high > c.prior_hi and c.close < c.prior_hi and bearish)
     failed_reclaim = bool(((f.low.iloc[-5:-1] < f.prior_lo.iloc[-5:-1]) & (f.close.iloc[-5:-1] > f.prior_lo.iloc[-5:-1])).any()) if long else bool(((f.high.iloc[-5:-1] > f.prior_hi.iloc[-5:-1]) & (f.close.iloc[-5:-1] < f.prior_hi.iloc[-5:-1])).any())
-    if strategy in ("breakout_volume", "donchian_breakout", "bollinger_squeeze", "range_expansion", "opening_range_breakout"):
+    if strategy in ("breakout_volume", "donchian_breakout", "range_expansion"):
         return (breakout, "confirmed_breakout" if breakout else None)
+    if strategy == "opening_range_breakout":
+        day=pd.to_datetime(f.time,unit="ms",utc=True).dt.floor("D")
+        day_rows=f.loc[day==day.iloc[-1]]
+        interval_ms=max(1,int(f.time.iloc[-1]-f.time.iloc[-2]))
+        bars=max(1,int(np.ceil(1_800_000/interval_ms)))
+        day_start=int(pd.Timestamp(day.iloc[-1]).timestamp()*1000)
+        formed=interval_ms<86_400_000 and int(f.time.iloc[-1])>=day_start+1_800_000 and len(day_rows)>=bars
+        opening=day_rows.iloc[:bars] if formed else day_rows.iloc[:0]
+        level=float(opening.high.max()) if long and len(opening) else float(opening.low.min()) if len(opening) else np.nan
+        ok=bool(np.isfinite(level) and (c.close>level if long else c.close<level) and directional and vol>=1.15)
+        return (ok, "30m_opening_range_breakout" if ok else None)
+    if strategy == "bollinger_squeeze":
+        width=4*f.close.rolling(20).std()/f.close.rolling(20).mean().replace(0,np.nan)
+        threshold=width.rolling(50).quantile(.2).iloc[-2] if len(width)>=51 else np.nan
+        squeeze=bool(pd.notna(threshold) and width.iloc[-2]<=threshold)
+        upper=f.close.rolling(20).mean().iloc[-1]+2*f.close.rolling(20).std().iloc[-1]
+        lower=f.close.rolling(20).mean().iloc[-1]-2*f.close.rolling(20).std().iloc[-1]
+        ok=bool(squeeze and (c.close>upper if long else c.close<lower) and directional and vol>=1.15)
+        return (ok, "bollinger_squeeze_expansion" if ok else None)
+    if strategy == "breakout_retest":
+        level=float(c.prior_hi) if long else float(c.prior_lo)
+        recent=f.iloc[-4:-1]
+        broke=bool((recent.close>level).any()) if long else bool((recent.close<level).any())
+        held=bool(c.low<=level*1.003 and c.close>level) if long else bool(c.high>=level*.997 and c.close<level)
+        ok=broke and held and directional and vol>=1.0
+        return (ok, "breakout_retest_held" if ok else None)
     if strategy in ("trend_pullback", "vwap_reclaim", "vwap_pullback", "ema_continuation",
                     "anchored_vwap", "rsi_reset_continuation", "support_rejection", "fib_retest"):
         ok = ema_pullback or vwap_reclaim
+        if strategy=="support_rejection":
+            ok=bool(c.low<=c.prior_lo*1.004 and c.close>c.prior_lo and bullish) if long else bool(c.high>=c.prior_hi*.996 and c.close<c.prior_hi and bearish)
+        elif strategy=="anchored_vwap":
+            anchor=c.get("avwap_swing_low",np.nan) if long else c.get("avwap_swing_high",np.nan)
+            ok=bool(pd.notna(anchor) and (c.low<=anchor*1.003 and c.close>anchor and bullish if long else c.high>=anchor*.997 and c.close<anchor and bearish))
+        elif strategy=="fib_retest":
+            prior=f.iloc[-51:-1]
+            hi=float(prior.high.max()); lo=float(prior.low.min()); span=max(hi-lo,1e-12)
+            levels=[hi-span*x for x in (.382,.5,.618)] if long else [lo+span*x for x in (.382,.5,.618)]
+            ok=min(abs(float(c.close)-x) for x in levels)<=.35*float(c.atr) and directional and close_above
         return (ok, "confirmed_pullback_or_reclaim" if ok else None)
     if strategy in ("liquidity_fvg", "turtle_soup", "equal_level_sweep", "breaker_block",
                     "mitigation_block", "premium_discount", "absorption_exhaustion", "cvd_divergence"):
@@ -877,6 +913,12 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
     mark=float(premium.get("markPrice",price) or price) if premium else price
     index=float(premium.get("indexPrice",mark) or mark) if premium else mark
     basis=(mark/index-1)*100 if index else None
+    micro={}
+    try:
+        import microstructure_streams
+        micro=microstructure_streams.snapshot(mode,symbol)
+    except Exception:
+        micro={}
     out=[]
     for tf in [x for x in timeframes if x != "1s"]:
         f=frames.get(tf)
@@ -943,31 +985,25 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             triggered,trigger_reason=entry_trigger(f,side,best_strategy)
             qualified=bool(score>=min_score and triggered)
             setup_state="QUALIFIED" if qualified else "TRIGGERED_LOW_SCORE" if triggered else "ARMED" if score>=max(45,min_score-10) else "WATCH"
-            micro={}
             micro_adjustment=0
-            try:
-                import microstructure_streams
-                micro=microstructure_streams.snapshot(mode,symbol)
-                if micro.get("status")=="ok" and int(micro.get("depth_age_ms",999999))<=10000:
-                    imb=float(micro.get("book",{}).get("weighted_imbalance_pct",0) or 0)
-                    prof=micro.get("volume_profile_15m",{}) or {}
-                    # Do not treat a short post-subscription sample as a complete 15m delta.
-                    delta_usable=(int(prof.get("trades",0) or 0)>=20 and float(prof.get("observed_window_pct",0) or 0)>=50)
-                    delta_pct=float(prof.get("delta_pct",0) or 0) if delta_usable else 0.0
-                    if side in ("BUY","LONG"):
-                        micro_adjustment += 2 if imb>=15 else -2 if imb<=-20 else 0
-                        if delta_usable: micro_adjustment += 2 if delta_pct>=8 else -2 if delta_pct<=-12 else 0
-                    else:
-                        micro_adjustment += 2 if imb<=-15 else -2 if imb>=20 else 0
-                        if delta_usable: micro_adjustment += 2 if delta_pct<=-8 else -2 if delta_pct>=12 else 0
-                    if mode=="Futures":
-                        liq=micro.get("liquidations_15m") or {}
-                        liq_buy=float(liq.get("buy_side_notional",0) or 0)
-                        liq_sell=float(liq.get("sell_side_notional",0) or 0)
-                        if side=="LONG" and liq_sell>liq_buy*1.5 and liq_sell>0: micro_adjustment+=1
-                        if side=="SHORT" and liq_buy>liq_sell*1.5 and liq_buy>0: micro_adjustment+=1
-            except Exception:
-                micro={}
+            if micro.get("status")=="ok" and int(micro.get("depth_age_ms",999999))<=10000:
+                imb=float(micro.get("book",{}).get("weighted_imbalance_pct",0) or 0)
+                prof=micro.get("volume_profile_15m",{}) or {}
+                # Do not treat a short post-subscription sample as a complete 15m delta.
+                delta_usable=(int(prof.get("trades",0) or 0)>=20 and float(prof.get("observed_window_pct",0) or 0)>=50)
+                delta_pct=float(prof.get("delta_pct",0) or 0) if delta_usable else 0.0
+                if side in ("BUY","LONG"):
+                    micro_adjustment += 2 if imb>=15 else -2 if imb<=-20 else 0
+                    if delta_usable: micro_adjustment += 2 if delta_pct>=8 else -2 if delta_pct<=-12 else 0
+                else:
+                    micro_adjustment += 2 if imb<=-15 else -2 if imb>=20 else 0
+                    if delta_usable: micro_adjustment += 2 if delta_pct<=-8 else -2 if delta_pct>=12 else 0
+                if mode=="Futures":
+                    liq=micro.get("liquidations_15m") or {}
+                    liq_buy=float(liq.get("buy_side_notional",0) or 0)
+                    liq_sell=float(liq.get("sell_side_notional",0) or 0)
+                    if side=="LONG" and liq_sell>liq_buy*1.5 and liq_sell>0: micro_adjustment+=1
+                    if side=="SHORT" and liq_buy>liq_sell*1.5 and liq_buy>0: micro_adjustment+=1
             score=max(0,min(100,score+micro_adjustment))
             qualified=bool(score>=min_score and triggered)
             setup_state="QUALIFIED" if qualified else "TRIGGERED_LOW_SCORE" if triggered else "ARMED" if score>=max(45,min_score-10) else "WATCH"
