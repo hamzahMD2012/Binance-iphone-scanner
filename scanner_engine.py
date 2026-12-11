@@ -934,14 +934,21 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         LIVE_CONTEXT[mode] = {"quote":quote,"timeframes":list(timeframes),"strategies":list(strategies),"capital":capital,"risk_pct":risk_pct,"leverage":leverage,"min_score":min_score,"ticks":{s:dict(ticks[s]) for s in candidates},"books":{s:dict(books[s]) for s in candidates},"premiums":{s:dict(premiums.get(s,{}) or {}) for s in candidates},"oi_changes":{},"symbols":list(candidates)}
     # Rank candle subscriptions by 24h quote volume. Scan scoring below is limited to
     # fresh candles in this bounded WebSocket subset; no per-symbol kline REST fallback.
+    stream_timeframes=list(dict.fromkeys(list(timeframes)+["1h","4h"]))
     try:
         import candle_streams
         priorities={s:float(ticks[s].get("quoteVolume",0) or 0) for s in candidates}
-        candle_coverage=candle_streams.subscribe_universe(mode,candidates,timeframes,priorities)
+        candle_coverage=candle_streams.subscribe_universe(mode,candidates,stream_timeframes,priorities)
         covered=set(candle_coverage or [])
         candidates=[s for s in candidates if s in covered]
     except Exception:
         candidates=[]
+    with LIVE_CONTEXT_LOCK:
+        if mode in LIVE_CONTEXT:
+            LIVE_CONTEXT[mode]["symbols"]=list(candidates)
+            LIVE_CONTEXT[mode]["ticks"]={s:dict(ticks[s]) for s in candidates}
+            LIVE_CONTEXT[mode]["books"]={s:dict(books[s]) for s in candidates}
+            LIVE_CONTEXT[mode]["premiums"]={s:dict(premiums.get(s,{}) or {}) for s in candidates}
     results=[]
     # Open-interest history is REST-only. Restrict it to the 24 most liquid
     # Futures candidates; the rest of the scan remains WebSocket-candle based.
@@ -954,14 +961,14 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         # cache and global per-instance scheduler remain mandatory.
         import candle_streams
         base,path=(FUT,"/fapi/v1/klines") if mode=="Futures" else (SPOT,"/api/v3/klines")
-        for tf in dict.fromkeys(timeframes):
+        for tf in stream_timeframes:
             if cancel_check and cancel_check(): return []
             if tf not in TIMEFRAMES: continue
             cached=candle_streams.get_rows(mode,sym,tf)
             if cached and len(cached)>=55 and candle_streams.is_fresh(mode,sym,tf):
                 continue
             try:
-                history=get_json(base+path,{"symbol":sym,"interval":tf,"limit":100},cache_ttl=60)
+                history=get_json(base+path,{"symbol":sym,"interval":tf,"limit":100},cache_ttl=0)
                 if history and len(history)>=55:
                     candle_streams.seed(mode,sym,tf,history)
                     candle_streams.mark_seeded(mode,sym,tf)
