@@ -662,12 +662,14 @@ def score_side(f: pd.DataFrame, side: str):
     directional = c.close > c.open if long else c.close < c.open
     range_expansion_pts = (12 if compressed and expansion and directional else 0) + (8 if vol >= 1.5 else 0) + (5 if trend else 0)
 
+    # Directionally correct failed-breakout/reclaim: bullish failed breakdown for LONG,
+    # bearish failed breakout for SHORT. The prior implementation scored the opposite.
     failed = bool(
-        ((f.high.iloc[-5:-1] > f.prior_hi.iloc[-5:-1]) & (f.close.iloc[-5:-1] < f.prior_hi.iloc[-5:-1])).any()
-        if long else
         ((f.low.iloc[-5:-1] < f.prior_lo.iloc[-5:-1]) & (f.close.iloc[-5:-1] > f.prior_lo.iloc[-5:-1])).any()
+        if long else
+        ((f.high.iloc[-5:-1] > f.prior_hi.iloc[-5:-1]) & (f.close.iloc[-5:-1] < f.prior_hi.iloc[-5:-1])).any()
     )
-    failed_breakout_pts = (15 if failed else 0) + (5 if (c.close < c.open if long else c.close > c.open) else 0) + (5 if vol >= 1.1 else 0)
+    failed_breakout_pts = (15 if failed else 0) + (5 if (c.close > c.open if long else c.close < c.open) else 0) + (5 if vol >= 1.1 else 0)
 
     ema_cont = bool(c.close > c.ema20 > c.ema50 and c.ema20 > p.ema20 and 48 <= rsi <= 70) if long else bool(c.close < c.ema20 < c.ema50 and c.ema20 < p.ema20 and 30 <= rsi <= 52)
     ema_continuation_pts = 25 if ema_cont else 0
@@ -686,11 +688,17 @@ def score_side(f: pd.DataFrame, side: str):
     avwap=float(avwap_low) if long and pd.notna(avwap_low) else float(avwap_high) if pd.notna(avwap_high) else np.nan
     anchored_vwap_pts=((15 if ((c.low<=avwap*1.003 and c.close>avwap) if long else (c.high>=avwap*.997 and c.close<avwap)) else 0)+(5 if trend else 0)+(5 if vol>=1.1 else 0)) if np.isfinite(avwap) else 0
 
-    # Opening-range proxy: first 30 minutes of UTC day, only used after the range has formed.
+    # True 30-minute UTC opening range: scale the number of bars to the chart interval.
+    # Disable on daily/weekly candles, where an intraday opening range is not meaningful.
     utc_day=pd.to_datetime(f.time,unit="ms",utc=True).dt.floor("D")
-    same=utc_day==utc_day.iloc[-1]
-    day_rows=f.loc[same]
-    opening=day_rows.iloc[:30] if len(day_rows)>=30 else day_rows.iloc[:0]
+    day_rows=f.loc[utc_day==utc_day.iloc[-1]]
+    tf_ms={"1m":60_000,"3m":180_000,"5m":300_000,"15m":900_000,"30m":1_800_000,
+           "1h":3_600_000,"2h":7_200_000,"4h":14_400_000,"1d":86_400_000,"1w":604_800_000}
+    interval_ms=int(f.time.iloc[-1]-f.time.iloc[-2]) if len(f)>1 else 60_000
+    opening_bars=max(1,int(np.ceil(1_800_000/max(interval_ms,1))))
+    day_start=int(pd.Timestamp(utc_day.iloc[-1]).timestamp()*1000)
+    range_formed=(interval_ms<86_400_000 and int(f.time.iloc[-1])>=day_start+1_800_000 and len(day_rows)>=opening_bars)
+    opening=day_rows.iloc[:opening_bars] if range_formed else day_rows.iloc[:0]
     or_high=float(opening.high.max()) if len(opening) else np.nan
     or_low=float(opening.low.min()) if len(opening) else np.nan
     opening_breakout_pts=(15 if np.isfinite(or_high) and ((c.close>or_high and long) or (c.close<or_low and not long)) else 0)+(5 if vol>=1.25 else 0)+(5 if trend else 0)
@@ -807,6 +815,48 @@ def score_side(f: pd.DataFrame, side: str):
         "absorption_exhaustion": clip(absorption_exhaustion_pts),
     }
 
+def entry_trigger(f: pd.DataFrame, side: str, strategy: str):
+    """Require a strategy-specific closed-candle trigger before a score becomes actionable."""
+    c, p = f.iloc[-1], f.iloc[-2]
+    long = side in ("BUY", "LONG")
+    bullish = bool(c.close > c.open)
+    bearish = bool(c.close < c.open)
+    directional = bullish if long else bearish
+    vol = float(c.volx) if pd.notna(c.volx) else 0.0
+    close_above = bool(c.close > c.ema9 > c.ema20) if long else bool(c.close < c.ema9 < c.ema20)
+    vwap_reclaim = bool(p.close <= p.vwap and c.close > c.vwap and bullish) if long else bool(p.close >= p.vwap and c.close < c.vwap and bearish)
+    ema_pullback = bool(c.low <= c.ema20 * 1.004 and c.close > c.ema20 and bullish) if long else bool(c.high >= c.ema20 * .996 and c.close < c.ema20 and bearish)
+    breakout = bool(c.close > c.prior_hi and vol >= 1.15 and bullish) if long else bool(c.close < c.prior_lo and vol >= 1.15 and bearish)
+    sweep_reclaim = bool(c.low < c.prior_lo and c.close > c.prior_lo and bullish) if long else bool(c.high > c.prior_hi and c.close < c.prior_hi and bearish)
+    failed_reclaim = bool(((f.low.iloc[-5:-1] < f.prior_lo.iloc[-5:-1]) & (f.close.iloc[-5:-1] > f.prior_lo.iloc[-5:-1])).any()) if long else bool(((f.high.iloc[-5:-1] > f.prior_hi.iloc[-5:-1]) & (f.close.iloc[-5:-1] < f.prior_hi.iloc[-5:-1])).any())
+    if strategy in ("breakout_volume", "donchian_breakout", "bollinger_squeeze", "range_expansion", "opening_range_breakout"):
+        return (breakout, "confirmed_breakout" if breakout else None)
+    if strategy in ("trend_pullback", "vwap_reclaim", "vwap_pullback", "ema_continuation",
+                    "anchored_vwap", "rsi_reset_continuation", "support_rejection", "fib_retest"):
+        ok = ema_pullback or vwap_reclaim
+        return (ok, "confirmed_pullback_or_reclaim" if ok else None)
+    if strategy in ("liquidity_fvg", "turtle_soup", "equal_level_sweep", "breaker_block",
+                    "mitigation_block", "premium_discount", "absorption_exhaustion", "cvd_divergence"):
+        structure = bool(c.close > p.swing_hi and bullish) if long else bool(c.close < p.swing_lo and bearish)
+        ok = sweep_reclaim or (structure and vol >= 1.0)
+        return (ok, "liquidity_reclaim_or_structure_shift" if ok else None)
+    if strategy == "failed_breakout":
+        return (failed_reclaim and directional, "failed_breakout_reclaim" if failed_reclaim and directional else None)
+    if strategy == "range_reversion":
+        mid=f.close.rolling(20).mean().iloc[-1]; sd=f.close.rolling(20).std().iloc[-1]
+        lower, upper=mid-2*sd, mid+2*sd
+        ok=bool(c.low<=lower and c.close>lower and bullish) if long else bool(c.high>=upper and c.close<upper and bearish)
+        return (ok, "range_edge_rejection" if ok else None)
+    if strategy in ("oi_price_confirmation", "oi_acceleration", "oi_flush_reversal", "funding_extreme_reversal"):
+        ok=directional and close_above and vol >= 1.0
+        return (bool(ok), "derivatives_confirmed_reversal_or_continuation" if ok else None)
+    # Momentum/flow/ADX playbooks still require directional price confirmation.
+    flow=float(c.buyratio) if pd.notna(c.buyratio) else .5
+    flow_ok=flow >= .50 if long else flow <= .50
+    ok=directional and close_above and flow_ok and vol >= 1.0
+    return (bool(ok), "directional_momentum_confirmation" if ok else None)
+
+
 def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strategies: list[str],
               tick: dict, book: dict, premium: dict, capital: float, risk_pct: float, leverage: int, min_score: int, oi_change: float | None = None, allow_rest: bool = True, include_forming: bool = False):
     # Always calculate the requested frame and the 1h/4h change fields.
@@ -831,7 +881,16 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
     for tf in [x for x in timeframes if x != "1s"]:
         f=frames.get(tf)
         if f is None or len(f)<50: continue
-        last=f.iloc[-1]; entry=float(last.close); atr=max(float(last.atr),entry*.0005)
+        last=f.iloc[-1]
+        # Use executable-side top-of-book as the entry estimate; candle close remains
+        # the signal reference. This avoids presenting a stale candle close as a fill.
+        try:
+            bid=float(book.get("bidPrice",0)); ask=float(book.get("askPrice",0))
+        except (TypeError,ValueError):
+            bid=ask=0.0
+        signal_close=float(last.close)
+        entry=(ask if side in ("BUY","LONG") and ask>0 else bid if side in ("SELL","SHORT") and bid>0 else signal_close)
+        atr=max(float(last.atr),entry*.0005)
         for side in sides:
             parts=score_side(f,side)
             if mode=="Futures":
@@ -853,22 +912,24 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             best=active_scores[0] if active_scores else 0.0
             second=active_scores[1] if len(active_scores)>1 else 0.0
             third=active_scores[2] if len(active_scores)>2 else 0.0
-            score=round((0.70*best+0.20*second+0.10*third)/25*100)
+            weights=[0.70,0.20,0.10][:len(active_scores)]
+            score=round((sum(w*v for w,v in zip(weights,active_scores))/sum(weights))/25*100)
             # Multi-timeframe agreement adds a modest confluence adjustment, not a strategy label.
             higher=[frames[x].iloc[-1] for x in ("15m","1h","4h","1d","1w") if x in frames and x != tf and frames[x] is not None]
             if higher:
                 agree=sum((r.close>r.ema20 if side in ("BUY","LONG") else r.close<r.ema20) for r in higher)
                 score=max(0,min(100,score + round((agree/len(higher)-.5)*10)))
             swing_stop=float(f.low.iloc[-6:].min())-.1*atr if side in ("BUY","LONG") else float(f.high.iloc[-6:].max())+.1*atr
-            structure_dist=abs(entry-swing_stop)
+            structure_dist=max(0.0,entry-swing_stop) if side in ("BUY","LONG") else max(0.0,swing_stop-entry)
             dist=max(1.35*atr,structure_dist,entry*.0008)
             d=1 if side in ("BUY","LONG") else -1
             stop=entry-d*dist; tp1=entry+d*dist*2; tp2=entry+d*dist*4
-            risk_cash=max(0,capital*risk_pct/100)
-            qty=risk_cash/dist if dist>0 else 0
+            risk_cap=max(0.0,capital*risk_pct/100)
+            qty=risk_cap/dist if dist>0 else 0.0
             max_notional=capital*(leverage if mode=="Futures" else 1)
-            qty=min(qty,max_notional/entry if entry else 0)
+            qty=min(qty,max_notional/entry if entry else 0.0)
             notional=qty*entry
+            actual_risk=qty*dist
             components={k:round(parts[k],1) for k in selected}
             # A minimum liquidity and spread penalty prevents thin markets ranking too highly.
             liquidity_penalty=0
@@ -878,13 +939,46 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             elif spread>30: liquidity_penalty+=15
             elif spread>15: liquidity_penalty+=7
             score=max(0,min(100,score-liquidity_penalty))
+            best_strategy=next((k for k in selected if float(parts.get(k,0))==best),selected[0])
+            triggered,trigger_reason=entry_trigger(f,side,best_strategy)
+            qualified=bool(score>=min_score and triggered)
+            setup_state="TRIGGERED" if triggered else "ARMED" if score>=max(45,min_score-10) else "WATCH"
+            micro={}
+            micro_adjustment=0
+            try:
+                import microstructure_streams
+                micro=microstructure_streams.snapshot(mode,symbol)
+                if micro.get("status")=="ok" and int(micro.get("depth_age_ms",999999))<=10000:
+                    imb=float(micro.get("book",{}).get("weighted_imbalance_pct",0) or 0)
+                    prof=micro.get("volume_profile_15m",{}) or {}
+                    delta_pct=float(prof.get("delta_pct",0) or 0)
+                    if side in ("BUY","LONG"):
+                        micro_adjustment += 2 if imb>=15 else -2 if imb<=-20 else 0
+                        micro_adjustment += 2 if delta_pct>=8 else -2 if delta_pct<=-12 else 0
+                    else:
+                        micro_adjustment += 2 if imb<=-15 else -2 if imb>=20 else 0
+                        micro_adjustment += 2 if delta_pct<=-8 else -2 if delta_pct>=12 else 0
+                    if mode=="Futures":
+                        liq=micro.get("liquidations_15m") or {}
+                        liq_buy=float(liq.get("buy_side_notional",0) or 0)
+                        liq_sell=float(liq.get("sell_side_notional",0) or 0)
+                        if side=="LONG" and liq_sell>liq_buy*1.5 and liq_sell>0: micro_adjustment+=1
+                        if side=="SHORT" and liq_buy>liq_sell*1.5 and liq_buy>0: micro_adjustment+=1
+            except Exception:
+                micro={}
+            score=max(0,min(100,score+micro_adjustment))
+            qualified=bool(score>=min_score and triggered)
+            setup_state="TRIGGERED" if triggered else "ARMED" if score>=max(45,min_score-10) else "WATCH"
             out.append({
                 "mode":mode,"quote_asset":quote,"symbol":symbol,"timeframe":tf,"side":side,
-                "score":score,"components":components,"qualified":score>=min_score,
-                "status":"BUY" if mode=="Spot" and side=="BUY" and score>=min_score else "SELL" if mode=="Spot" and side=="SELL" and score>=min_score else "LONG" if mode=="Futures" and side=="LONG" and score>=min_score else "SHORT" if mode=="Futures" and side=="SHORT" and score>=min_score else "WATCH",
+                "score":score,"components":components,"qualified":qualified,
+                "status":"BUY" if mode=="Spot" and side=="BUY" and qualified else "SELL" if mode=="Spot" and side=="SELL" and qualified else "LONG" if mode=="Futures" and side=="LONG" and qualified else "SHORT" if mode=="Futures" and side=="SHORT" and qualified else "WATCH",
+                "setup_state":setup_state,"setup_triggered":triggered,"trigger_reason":trigger_reason,
+                "best_strategy":best_strategy,"microstructure_adjustment":micro_adjustment,
+                "microstructure":micro if micro.get("status")=="ok" else None,
                 "execution_supported": True,"signal_note":"Bearish Spot SELL/exit signal; it does not open a short position." if mode=="Spot" and side=="SELL" else None,
-                "price":price,"entry":entry,"stop":stop,"target1":tp1,"target2":tp2,
-                "qty_est":qty,"notional_est":notional,"risk_usdt":risk_cash,
+                "price":price,"signal_close":signal_close,"entry":entry,"entry_vs_signal_close_pct":((entry/signal_close-1)*100) if signal_close else None,"stop":stop,"target1":tp1,"target2":tp2,
+                "qty_est":qty,"notional_est":notional,"risk_usdt":actual_risk,"risk_cap_usdt":risk_cap,
                 "margin_est":notional/leverage if mode=="Futures" and leverage else notional,
                 "leverage":leverage if mode=="Futures" else 1,
                 "change_1h_pct":(float(frames["1h"].iloc[-1].close)/float(frames["1h"].iloc[-2].close)-1)*100 if frames.get("1h") is not None else None,
@@ -941,6 +1035,8 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         candle_coverage=candle_streams.subscribe_universe(mode,candidates,stream_timeframes,priorities)
         covered=set(candle_coverage or [])
         candidates=[s for s in candidates if s in covered]
+        # Process the best liquidity first; preserve the stream coverage selection itself.
+        candidates.sort(key=lambda s:float(ticks[s].get("quoteVolume",0) or 0),reverse=True)
     except Exception:
         candidates=[]
     with LIVE_CONTEXT_LOCK:
@@ -985,8 +1081,6 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 hist=get_json(FUT+"/futures/data/openInterestHist",{"symbol":sym,"period":"5m","limit":2},cache_ttl=120)
                 if len(hist)>=2 and float(hist[-2].get("sumOpenInterest",0))>0:
                     oi_change=(float(hist[-1]["sumOpenInterest"])/float(hist[-2]["sumOpenInterest"])-1)*100
-            except BinanceRestBlocked:
-                raise
             except BinanceRestBlocked:
                 raise
             except Exception:
