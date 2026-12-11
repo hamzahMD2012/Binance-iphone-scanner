@@ -592,7 +592,7 @@ def clip(v): return max(0, min(25, float(v)))
 
 def normalize_strategy_score(active_scores):
     """Normalize top-three playbook confluence so score scale is selection-count invariant."""
-    values=sorted((float(v) for v in active_scores),reverse=True)[:3]
+    values=sorted((float(v) for v in active_scores if float(v)>0),reverse=True)[:3]
     if not values:
         return 0
     weights=[0.70,0.20,0.10][:len(values)]
