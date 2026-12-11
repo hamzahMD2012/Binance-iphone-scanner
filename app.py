@@ -462,6 +462,19 @@ def start_public_market_streams():
                 CANDLE_BOOTSTRAP[mode]["status"]="timed_out"
     threading.Thread(target=bootstrap_candles,name="candle-ws-bootstrap",daemon=True).start()
 
+    # Bounded depth/trade/liquidation feeds use public WebSockets only.
+    def bootstrap_microstructure():
+        import microstructure_streams
+        while True:
+            for mode in ("Spot", "Futures"):
+                try:
+                    feed=market_streams.snapshot(mode)
+                    microstructure_streams.subscribe_from_feed(mode, feed, max_symbols=24)
+                except Exception:
+                    pass
+            time.sleep(15)
+    threading.Thread(target=bootstrap_microstructure,name="microstructure-ws-bootstrap",daemon=True).start()
+
 @app.get("/api/v2/rest-health")
 def v2_rest_health():
     # Local diagnostics only; never makes a Binance request.
@@ -494,7 +507,22 @@ def v2_feed_health():
     except Exception as exc:
         for mode in ("Spot","Futures"):
             result[mode]["klines"]={"error":str(exc)[:180]}
+    try:
+        import microstructure_streams
+        for mode in ("Spot","Futures"):
+            result[mode]["microstructure"]=microstructure_streams.health(mode)
+    except Exception as exc:
+        for mode in ("Spot","Futures"):
+            result[mode]["microstructure"]={"error":str(exc)[:180]}
     return {"source":"public_websocket","read_only":True,"candle_bootstrap":CANDLE_BOOTSTRAP,"feeds":result}
+
+@app.get("/api/v2/microstructure")
+def v2_microstructure(mode: str = "Spot", symbol: str = "BTCUSDT"):
+    # Local cache only: no REST requests and no trading/account access.
+    if mode not in ("Spot", "Futures"):
+        raise HTTPException(400, "mode must be Spot or Futures")
+    import microstructure_streams
+    return microstructure_streams.snapshot(mode, symbol)
 
 @app.get("/api/v2/tick")
 def v2_live_tick(mode: str = "Spot", quote_asset: str = "USDT"):
