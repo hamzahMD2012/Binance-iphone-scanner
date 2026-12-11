@@ -30,6 +30,7 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(scanner_engine.normalize_strategy_score([25]), 100)
         self.assertEqual(scanner_engine.normalize_strategy_score([25, 0]), 100)
         self.assertEqual(scanner_engine.normalize_strategy_score([25, 25, 25]), 100)
+        self.assertEqual(scanner_engine.normalize_strategy_score([10, 25, 20]), 56)
         self.assertEqual(scanner_engine.normalize_strategy_score([]), 0)
 
     def test_futures_directions_match_spot_directional_logic(self):
