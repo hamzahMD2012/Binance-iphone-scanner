@@ -985,6 +985,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             sizing_applicable=not (mode=="Spot" and side=="SELL")
             if not sizing_applicable:
                 qty=None; notional=None; actual_risk=None
+                stop=None; tp1=None; tp2=None
             components={k:round(parts[k],1) for k in selected}
             # A minimum liquidity and spread penalty prevents thin markets ranking too highly.
             liquidity_penalty=0
