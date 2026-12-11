@@ -62,15 +62,14 @@ async function pollFeedHealth(){
 }
 
 function setScannerLight(state,label){const el=document.getElementById('scannerIndicator'),txt=document.getElementById('scannerIndicatorText');if(!el||!txt)return;el.dataset.state=state;txt.textContent=label||({active:'SCANNING',starting:'STARTING',idle:'SCANNER IDLE'}[state]||'SCANNER IDLE')}
-function syncScannerLight(){const el=document.getElementById('scannerIndicator');if(el?.dataset.state==='blocked')return;if(document.getElementById('scanAllBtn')?.disabled||document.getElementById('bullStart')?.disabled){setScannerLight('active','SCANNING')}else if(document.getElementById('live1s')?.checked){setScannerLight('active','LIVE FEED')}else{setScannerLight('idle','SCANNER IDLE')}}
+function syncScannerLight(){const el=document.getElementById('scannerIndicator');if(el?.dataset.state==='blocked')return;if(document.getElementById('scanAllBtn')?.disabled){setScannerLight('active','SCANNING')}else if(document.getElementById('live1s')?.checked){setScannerLight('active','LIVE FEED')}else{setScannerLight('idle','SCANNER IDLE')}}
 const $=id=>document.getElementById(id),fmt=(x,d=4)=>x==null||!Number.isFinite(Number(x))?'—':Number(x).toLocaleString(undefined,{maximumFractionDigits:d});
 pollFeedHealth();feedHealthTimer=setInterval(pollFeedHealth,10000);
 function applyRestAvailability(blocked,detail){
- const scan=$('scanAllBtn'),bull=$('bullStart'),repeat=$('repeatScan');
+ const scan=$('scanAllBtn'),repeat=$('repeatScan');
  if(scan){scan.title=blocked?'Disabled while Binance REST is blocked':'';scan.disabled=blocked||!!scanTimer;if(blocked)scan.textContent='Full scan unavailable · Binance REST blocked';else if(!scanTimer)scan.textContent='Scan ALL active Binance pairs';}
- if(bull){bull.title=blocked?'Disabled while Binance REST is blocked':'';bull.disabled=blocked||!!bullTimer;if(blocked)bull.textContent='Bullseye unavailable · Binance REST blocked';else if(!bullTimer)bull.textContent='Run GPT Bullseye · scan all active pairs';}
  if(repeat){repeat.disabled=blocked;if(blocked)repeat.value='0';}
- if(blocked){clearInterval(repeatTimer);repeatTimer=null; if($('scanStatus'))$('scanStatus').textContent='Full scans are paused until Binance REST access is restored. Live WebSocket prices may continue; no scan is running.';if($('bullStatus'))$('bullStatus').textContent='Bullseye is paused until Binance REST access is restored. Live feeds may continue.';setScannerLight('blocked','REST API BLOCKED');}
+ if(blocked){clearInterval(repeatTimer);repeatTimer=null; if($('scanStatus'))$('scanStatus').textContent='Full scans are paused until Binance REST access is restored. Live WebSocket prices may continue; no scan is running.';setScannerLight('blocked','REST API BLOCKED');}
  else if(document.getElementById('scannerIndicator')?.dataset.state==='blocked')syncScannerLight();
 }
 async function pollRestHealth(){try{const r=await fetch('/api/v2/rest-health',{cache:'no-store'}),j=await r.json(),el=$('restFeedState');if(!el)return;if(j.blocked){const mins=Math.ceil((j.retry_in_seconds||0)/60);el.className='feedbad';el.textContent='REST PAUSED · HTTP '+j.status+' · '+mins+' min remaining · full scans unavailable';applyRestAvailability(true,j);}else{el.className='feedok';el.textContent='REST available · full scans can start (subject to Binance response)';applyRestAvailability(false,j);}}catch(e){const el=$('restFeedState');if(el){el.className='feedwarn';el.textContent='REST health check unavailable';}}}
