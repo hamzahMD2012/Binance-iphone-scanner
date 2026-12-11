@@ -1025,8 +1025,9 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                     liq=micro.get("liquidations_15m") or {}
                     liq_buy=float(liq.get("buy_side_notional",0) or 0)
                     liq_sell=float(liq.get("sell_side_notional",0) or 0)
-                    if side=="LONG" and liq_sell>liq_buy*1.5 and liq_sell>0: micro_adjustment+=1
-                    if side=="SHORT" and liq_buy>liq_sell*1.5 and liq_buy>0: micro_adjustment+=1
+                    if liq.get("sample_complete") and not liq.get("buffer_capped"):
+                        if side=="LONG" and liq_sell>liq_buy*1.5 and liq_sell>0: micro_adjustment+=1
+                        if side=="SHORT" and liq_buy>liq_sell*1.5 and liq_buy>0: micro_adjustment+=1
             score=max(0,min(100,score+micro_adjustment))
             qualified=bool(score>=min_score and triggered)
             setup_state="QUALIFIED" if qualified else "TRIGGERED_LOW_SCORE" if triggered else "ARMED" if score>=max(45,min_score-10) else "WATCH"
