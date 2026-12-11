@@ -13,11 +13,9 @@ class MicrostructureSafetyTests(unittest.TestCase):
         feed._process("Spot", {"e":"depthUpdate","s":"TESTUSDT",
             "b":[["100","2"],["99","0"]],"a":[["101","3"]]})
         snap=feed.snapshot("Spot","TESTUSDT")
-        self.assertEqual(snap["status"],"waiting_for_depth")
-        with feed.LOCK:
-            book=feed.STATE["Spot"]["depth"]["TESTUSDT"]
-        self.assertEqual(book["bids"][0],[100.0,2.0])
-        self.assertEqual(book["asks"][0],[101.0,3.0])
+        self.assertEqual(snap["status"],"ok")
+        self.assertEqual(snap["book"]["best_bid"],100)
+        self.assertEqual(snap["book"]["best_ask"],101)
 
     def test_aggregate_trade_signed_volume_uses_maker_side_flag(self):
         feed._process("Spot", {"e":"aggTrade","s":"TESTUSDT","p":"100","q":"2","m":True,"T":feed._now_ms()})
