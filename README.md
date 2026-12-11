@@ -110,7 +110,7 @@ Without VAPID configuration, the in-app alert inbox and foreground notifications
 - Live signals now separate a confluence score from a strategy-specific closed-candle trigger. A high score without an actual trigger is shown as WATCH/ARMED rather than a qualified BUY/LONG/SHORT opportunity.
 - The 0–100 strategy score is normalized for the number of selected playbooks, so enabling one strategy no longer artificially caps the score at 70.
 - The selected setup is chosen deterministically from playbooks that actually triggered. Signal states distinguish QUALIFIED, TRIGGERED_LOW_SCORE, ARMED and WATCH.
-- Spot remains long-only for entries. Bearish Spot signals are exit/avoidance research, not short entries. Futures retains separate LONG and SHORT directions.
+- Spot remains long-only for entries. Bearish Spot signals are exit/avoidance research, not short entries; they do not receive short-style stops, targets or position sizing and are excluded from Bullseye entry ranking. Futures retains separate LONG and SHORT directions.
 - Opening-range logic now represents the first 30 minutes of the UTC day, scaling its candle count to the selected intraday interval and disabling it on daily/weekly bars.
 - Failed-breakout scoring is directionally corrected: failed breakdown/reclaim supports bullish setups; failed upside breakout/rejection supports bearish setups.
 - Entry estimates use the ask for BUY/LONG and bid for SELL/SHORT when available. Position sizing reports actual estimated stop-risk after the notional cap, rather than the uncapped risk budget.
