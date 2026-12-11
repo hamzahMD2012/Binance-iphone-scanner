@@ -932,8 +932,8 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     candidates=[s for s in pairs if s in ticks and s in books]
     with LIVE_CONTEXT_LOCK:
         LIVE_CONTEXT[mode] = {"quote":quote,"timeframes":list(timeframes),"strategies":list(strategies),"capital":capital,"risk_pct":risk_pct,"leverage":leverage,"min_score":min_score,"ticks":{s:dict(ticks[s]) for s in candidates},"books":{s:dict(books[s]) for s in candidates},"premiums":{s:dict(premiums.get(s,{}) or {}) for s in candidates},"oi_changes":{},"symbols":list(candidates)}
-    # Rank candle subscriptions by 24h quote volume. Full scan coverage remains;
-    # symbols outside the bounded WS subset use shared, rate-limited REST fallback.
+    # Rank candle subscriptions by 24h quote volume. Scan scoring below is limited to
+    # fresh candles in this bounded WebSocket subset; no per-symbol kline REST fallback.
     try:
         import candle_streams
         priorities={s:float(ticks[s].get("quoteVolume",0) or 0) for s in candidates}
