@@ -1045,8 +1045,8 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 pass
     results.sort(key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)
     scan_error=next((x["error"] for x in results if x.get("error") and "Binance REST" in x["error"]),None)
-    return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"universe_pairs":universe_count,
-            "selected_pairs":len(pairs),"candle_coverage_pairs":len(candidates),"discovered_pairs":universe_count,"processed":done,"signals":results,"error":scan_error,
+    return {"mode":mode,"quote_asset":quote,"total_pairs":len(candidates),"universe_pairs":universe_count,
+            "selected_pairs":len(candidates),"requested_pairs":len(pairs),"candle_coverage_pairs":len(candidates),"discovered_pairs":universe_count,"processed":done,"signals":results,"error":scan_error,
             "generated_at":int(time.time()*1000)}
 
 def live_prices(mode: str):
