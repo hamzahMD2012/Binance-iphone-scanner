@@ -56,18 +56,28 @@ def fetch_1m(mode,symbol,days,cache_dir):
     return df
 
 def fetch_funding_rates(symbol,days):
-    """Fetch public USD-M funding history for realistic perpetual PnL accounting."""
+    """Fetch public USD-M funding history, paging to cover up to 365 requested days."""
     end=int(datetime.now(timezone.utc).timestamp()*1000); start=end-days*86400000
-    rows=[]
-    batch=intraday_engine.get_json(FUT+"/fapi/v1/fundingRate",
-        {"symbol":symbol,"startTime":start,"endTime":end,"limit":1000},
-        timeout=25,cache_ttl=0)
-    for item in batch or []:
-        try:
-            rows.append({"fundingTime":int(item["fundingTime"]),"fundingRate":float(item["fundingRate"])})
-        except (KeyError,TypeError,ValueError):
-            continue
-    return sorted(rows,key=lambda x:x["fundingTime"])
+    rows=[]; cursor=start
+    while cursor<end:
+        batch=intraday_engine.get_json(FUT+"/fapi/v1/fundingRate",
+            {"symbol":symbol,"startTime":cursor,"endTime":end,"limit":1000},
+            timeout=25,cache_ttl=0)
+        if not batch: break
+        valid=[]
+        for item in batch:
+            try:
+                valid.append({"fundingTime":int(item["fundingTime"]),"fundingRate":float(item["fundingRate"])})
+            except (KeyError,TypeError,ValueError):
+                continue
+        if not valid: break
+        rows.extend(valid)
+        next_cursor=max(x["fundingTime"] for x in valid)+1
+        if next_cursor<=cursor: break
+        cursor=next_cursor
+        if len(batch)<1000: break
+    unique={x["fundingTime"]:x for x in rows}
+    return [unique[k] for k in sorted(unique)]
 
 
 def resample(df,rule):
