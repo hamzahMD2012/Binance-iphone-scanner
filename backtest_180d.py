@@ -14,12 +14,25 @@ COLS=['open_time','open','high','low','close','volume','close_time','quote_volum
 
 def fetch_1m(mode,symbol,days,cache_dir):
     os.makedirs(cache_dir,exist_ok=True); path=os.path.join(cache_dir,f'{mode}_{symbol}_{days}d_1m.csv')
+    end=int(datetime.now(timezone.utc).timestamp()*1000); start=end-days*86400000
     if os.path.exists(path):
-        df=pd.read_csv(path)
-        if len(df)>100: return df
+        try:
+            cached=pd.read_csv(path)
+            if len(cached)>100 and 'open_time' in cached:
+                stamps=pd.to_numeric(cached.open_time,errors='coerce').dropna()
+                # A days-named cache can be stale after yesterday's run or incomplete
+                # after a rate-limit interruption. Reuse only if it spans this request.
+                complete=(not stamps.empty and int(stamps.min())<=start+120_000
+                          and int(stamps.max())>=end-240_000
+                          and len(stamps)>=int(days*1440*.985))
+                if complete:
+                    return cached.sort_values('open_time').drop_duplicates('open_time').reset_index(drop=True)
+        except Exception:
+            pass
+        try: os.remove(path)
+        except OSError: pass
     base=FUT if mode=='Futures' else SPOT
     endpoint='/fapi/v1/klines' if mode=='Futures' else '/api/v3/klines'
-    end=int(datetime.now(timezone.utc).timestamp()*1000); start=end-days*86400000
     limit=1500 if mode=='Futures' else 1000; rows=[]; cursor=start
     while cursor<end:
         # Backtest downloads share the exact same IP-wide scheduler and
