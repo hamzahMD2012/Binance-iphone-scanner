@@ -30,6 +30,31 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(score_side(self.frame,"LONG"),score_side(self.frame,"BUY"))
         self.assertEqual(score_side(self.frame,"SHORT"),score_side(self.frame,"SELL"))
 
+    def test_breakout_playbook_requires_a_real_directional_trigger(self):
+        ok, reason = scanner_engine.entry_trigger(self.frame, "LONG", "breakout_volume")
+        self.assertTrue(ok)
+        self.assertEqual(reason, "confirmed_breakout")
+        no_break = self.frame.copy()
+        no_break["prior_hi"] = no_break["close"] + 1
+        ok, reason = scanner_engine.entry_trigger(no_break, "LONG", "breakout_volume")
+        self.assertFalse(ok)
+        self.assertIsNone(reason)
+
+    def test_futures_long_and_short_triggers_are_directional(self):
+        long_ok, _ = scanner_engine.entry_trigger(self.frame, "LONG", "trend_pullback")
+        short_ok, _ = scanner_engine.entry_trigger(self.frame, "SHORT", "trend_pullback")
+        self.assertTrue(long_ok)
+        self.assertFalse(short_ok)
+
+    def test_failed_breakout_component_uses_correct_direction(self):
+        frame = self.frame.copy()
+        frame.loc[75, "low"] = frame.loc[75, "prior_lo"] - 0.2
+        frame.loc[75, "close"] = frame.loc[75, "prior_lo"] + 0.1
+        frame.loc[75, "open"] = frame.loc[75, "close"] - 0.1
+        long_score = score_side(frame, "LONG")["failed_breakout"]
+        short_score = score_side(frame, "SHORT")["failed_breakout"]
+        self.assertGreater(long_score, short_score)
+
 class PairSelectionTests(unittest.TestCase):
     @patch("scanner_engine.scan_pair")
     @patch("candle_streams.subscribe_universe")
