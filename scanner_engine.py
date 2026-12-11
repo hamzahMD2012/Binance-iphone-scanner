@@ -589,6 +589,16 @@ def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_res
 
 def clip(v): return max(0, min(25, float(v)))
 
+
+def normalize_strategy_score(active_scores):
+    """Normalize top-three playbook confluence so score scale is selection-count invariant."""
+    values=sorted((float(v) for v in active_scores),reverse=True)[:3]
+    if not values:
+        return 0
+    weights=[0.70,0.20,0.10][:len(values)]
+    return round((sum(w*v for w,v in zip(weights,values))/sum(weights))/25*100)
+
+
 def score_side(f: pd.DataFrame, side: str):
     c, p = f.iloc[-1], f.iloc[-2]
     long = side in ("BUY", "LONG")
@@ -955,8 +965,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             best=active_scores[0] if active_scores else 0.0
             second=active_scores[1] if len(active_scores)>1 else 0.0
             third=active_scores[2] if len(active_scores)>2 else 0.0
-            weights=[0.70,0.20,0.10][:len(active_scores)]
-            score=round((sum(w*v for w,v in zip(weights,active_scores))/sum(weights))/25*100)
+            score=normalize_strategy_score(active_scores)
             # Multi-timeframe agreement adds a modest confluence adjustment, not a strategy label.
             higher=[frames[x].iloc[-1] for x in ("15m","1h","4h","1d","1w") if x in frames and x != tf and frames[x] is not None]
             if higher:
