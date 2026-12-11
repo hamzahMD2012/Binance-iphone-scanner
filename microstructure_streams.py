@@ -99,7 +99,14 @@ def _worker(mode: str):
         def on_message(_ws, message):
             try:
                 obj = json.loads(message)
+                stream = obj.get("stream") if isinstance(obj, dict) else None
                 payload = obj.get("data", obj) if isinstance(obj, dict) else obj
+                # Binance partial-depth snapshots carry lastUpdateId/bids/asks
+                # but omit event type and symbol; recover both from the wrapper.
+                if isinstance(payload, dict) and stream and "@depth" in stream:
+                    payload = dict(payload)
+                    payload["e"] = "depthUpdate"
+                    payload["s"] = stream.split("@", 1)[0].upper()
                 _process(mode, payload)
             except Exception:
                 pass
