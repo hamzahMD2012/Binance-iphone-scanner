@@ -303,6 +303,7 @@ def snapshot(mode: str, symbol: str):
                              "events": len(liq15), "total_notional": liq_buy + liq_sell,
                              "observed_feed_coverage_ms":liq_coverage_ms,
                              "buffer_capped":liq_buffer_capped,
+                             "sample_complete":liq_coverage_ms>=15*60*1000 and not liq_buffer_capped,
                              "note":"Force-order events are Binance liquidation snapshots, not a complete liquidation tape."} if mode == "Futures" else None,
         "source": "Binance public WebSocket", "read_only": True, "error": error,
     }
