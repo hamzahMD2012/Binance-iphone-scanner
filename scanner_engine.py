@@ -1269,8 +1269,12 @@ def live_recalculate(mode: str, max_symbols: int = 60):
                              premiums.get(symbol, {}), capital, risk_pct, leverage, min_score,
                              oi_change=oi_changes.get(symbol), allow_rest=False, include_forming=True)
             for row in rows:
+                # A forming candle may move back before close: never publish it as qualified.
+                row["qualified"] = False
+                row["status"] = "WATCH"
+                row["setup_state"] = "PROVISIONAL_INTRABAR"
                 row["signal_stage"] = "PROVISIONAL_INTRABAR"
-                row["signal_note"] = "Provisional live score using the forming candle; confirm at candle close."
+                row["signal_note"] = "Provisional live score using the forming candle; no qualified entry until candle close."
                 row["updated_at"] = stamp
             output.extend(rows)
         except Exception:
