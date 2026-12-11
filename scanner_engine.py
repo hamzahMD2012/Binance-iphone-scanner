@@ -931,9 +931,9 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
         except (TypeError,ValueError):
             bid=ask=0.0
         signal_close=float(last.close)
-        entry=(ask if side in ("BUY","LONG") and ask>0 else bid if side in ("SELL","SHORT") and bid>0 else signal_close)
-        atr=max(float(last.atr),entry*.0005)
         for side in sides:
+            entry=(ask if side in ("BUY","LONG") and ask>0 else bid if side in ("SELL","SHORT") and bid>0 else signal_close)
+            atr=max(float(last.atr),entry*.0005)
             parts=score_side(f,side)
             if mode=="Futures":
                 candle_move=(float(last.close)/float(f.iloc[-2].close)-1)*100 if float(f.iloc[-2].close) else 0
