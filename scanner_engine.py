@@ -714,9 +714,18 @@ def score_side(f: pd.DataFrame, side: str):
     volume_climax_reversal_pts=(15 if climax else 0)+(5 if (c.close>c.ema20 if long else c.close<c.ema20) else 0)+(5 if pd.notna(c.adx) and c.adx<25 else 0)
 
     relative_volume_trend_pts=(10 if vol>=1.5 else 0)+(5 if trend else 0)+(5 if (c.close>c.vwap if long else c.close<c.vwap) else 0)+(5 if pd.notna(c.adx) and c.adx>=18 else 0)
-    macd_momentum_pts=(15 if ((c.macd>c.macd_signal and c.macd_hist>0) if long else (c.macd<c.macd_signal and c.macd_hist<0)) else 0)+(5 if (c.macd_hist>p.macd_hist if long else c.macd_hist<p.macd_hist) else 0)+(5 if trend else 0)
-    money_flow_confirmation_pts=(10 if ((c.mfi>=55 and c.cmf20>0) if long else (c.mfi<=45 and c.cmf20<0)) else 0)+(8 if ((c.obv>f.obv.iloc[-6] if long else c.obv<f.obv.iloc[-6])) else 0)+(7 if (c.close>c.vwap if long else c.close<c.vwap) else 0)
-    donchian_breakout_pts=(15 if ((c.close>c.donchian_high) if long else (c.close<c.donchian_low)) else 0)+(5 if vol>=1.25 else 0)+(5 if trend else 0)
+    macd=float(c.get("macd",0)) if pd.notna(c.get("macd",0)) else 0.0
+    macd_signal=float(c.get("macd_signal",0)) if pd.notna(c.get("macd_signal",0)) else 0.0
+    macd_hist=float(c.get("macd_hist",0)) if pd.notna(c.get("macd_hist",0)) else 0.0
+    prior_macd_hist=float(p.get("macd_hist",0)) if pd.notna(p.get("macd_hist",0)) else 0.0
+    mfi=float(c.get("mfi",50)) if pd.notna(c.get("mfi",50)) else 50.0
+    cmf=float(c.get("cmf20",0)) if pd.notna(c.get("cmf20",0)) else 0.0
+    obv_now=float(c.get("obv",0)) if pd.notna(c.get("obv",0)) else 0.0
+    obv_prior=float(f.obv.iloc[-6]) if "obv" in f.columns and pd.notna(f.obv.iloc[-6]) else obv_now
+    donch_high=c.get("donchian_high",np.nan); donch_low=c.get("donchian_low",np.nan)
+    macd_momentum_pts=(15 if ((macd>macd_signal and macd_hist>0) if long else (macd<macd_signal and macd_hist<0)) else 0)+(5 if (macd_hist>prior_macd_hist if long else macd_hist<prior_macd_hist) else 0)+(5 if trend else 0)
+    money_flow_confirmation_pts=(10 if ((mfi>=55 and cmf>0) if long else (mfi<=45 and cmf<0)) else 0)+(8 if ((obv_now>obv_prior if long else obv_now<obv_prior)) else 0)+(7 if (c.close>c.vwap if long else c.close<c.vwap) else 0)
+    donchian_breakout_pts=(15 if ((pd.notna(donch_high) and c.close>donch_high) if long else (pd.notna(donch_low) and c.close<donch_low)) else 0)+(5 if vol>=1.25 else 0)+(5 if trend else 0)
     trend_strength_adx_pts=(10 if pd.notna(c.adx) and c.adx>=20 else 0)+(8 if trend else 0)+(7 if (c.ema20>p.ema20 if long else c.ema20<p.ema20) else 0)
 
     # Turtle Soup: sweep a prior 20-bar extreme and close back inside it.
