@@ -13,7 +13,7 @@ A responsive Progressive Web App backed by FastAPI. It is designed to be opened 
 ## Features in this build
 - Mobile-first PWA shell and desktop-responsive dashboard.
 - Dynamic full-universe scans of all active Binance Spot pairs (USDT, USDC, USD) or USD-M perpetual Futures pairs (USDT, USDC). All pairs are selected by default; searchable pair pickers in both Full-market and Bullseye scans allow optional individual/multiple-pair selection or clearing/restoring the full universe.
-- Separate Spot BUY/SELL-exit scoring and isolated-margin-only USDⓈ-M perpetual Futures LONG/SHORT scoring; intraday-only 1m, 5m, 15m, 30m, 1h, 2h and 4h candle choices.
+- Dedicated Spot and Isolated Futures scanner workspaces with independent quote universes, pair selections, timeframes, strategies, risk settings and scan sessions. Spot is long-only BUY with bearish SELL/exit alerts; USDⓈ-M perpetual Futures supports LONG/SHORT and a 1–50x isolated-margin sizing assumption. Supported candle intervals: 1m, 3m, 5m, 15m, 30m, 1h, 2h, 4h, 1D and 1W; 1-second mode is live-price refresh only, not native candles.
 - Selectable/deselectable Spot and Futures playbooks, 0–100 opportunity scores, entry/stop/take-profit levels, volume, spread, 1h/4h/24h changes, Futures funding/open interest/mark-index basis, position sizing and calculators.
 - Browser notification permission and qualified-signal notifications while the app is open.
 - Legacy cloud alert monitor is separate from the new all-market scanner and is disabled in the current full-market build to avoid scanning a fixed coin list.

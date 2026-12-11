@@ -13,8 +13,8 @@ import requests
 SPOT = "https://api.binance.com"
 FUT = "https://fapi.binance.com"
 QUOTES = {"USDT", "USDC", "USD"}
-TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h", "2h", "4h"}
-STRATEGIES = {"trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion", "anchored_vwap", "oi_price_confirmation", "funding_extreme_reversal", "opening_range_breakout", "rsi_reset_continuation", "bollinger_squeeze", "support_rejection", "volume_climax_reversal", "relative_volume_trend", "turtle_soup", "equal_level_sweep", "cvd_divergence", "breaker_block", "mitigation_block", "premium_discount", "absorption_exhaustion", "oi_acceleration", "oi_flush_reversal"}
+TIMEFRAMES = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "1d", "1w"}
+STRATEGIES = {"macd_momentum", "money_flow_confirmation", "donchian_breakout", "trend_strength_adx", "trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion", "anchored_vwap", "oi_price_confirmation", "funding_extreme_reversal", "opening_range_breakout", "rsi_reset_continuation", "bollinger_squeeze", "support_rejection", "volume_climax_reversal", "relative_volume_trend", "turtle_soup", "equal_level_sweep", "cvd_divergence", "breaker_block", "mitigation_block", "premium_discount", "absorption_exhaustion", "oi_acceleration", "oi_flush_reversal"}
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.1"})
 CACHE: dict[tuple[str,str], tuple[float,list[str]]] = {}
@@ -538,6 +538,21 @@ def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_res
     if len(f) < 50: return None
     c = f.close
     for n in (9,20,50): f[f"ema{n}"] = c.ewm(span=n, adjust=False).mean()
+    # Professional technical-analysis context derived from public OHLCV (not order-book/footprint data).
+    e12=c.ewm(span=12,adjust=False).mean(); e26=c.ewm(span=26,adjust=False).mean()
+    f["macd"]=e12-e26; f["macd_signal"]=f["macd"].ewm(span=9,adjust=False).mean(); f["macd_hist"]=f["macd"]-f["macd_signal"]
+    bb_mid=c.rolling(20).mean(); bb_sd=c.rolling(20).std()
+    f["bb_mid"]=bb_mid; f["bb_upper"]=bb_mid+2*bb_sd; f["bb_lower"]=bb_mid-2*bb_sd
+    f["bb_width_pct"]=(f["bb_upper"]-f["bb_lower"])/bb_mid.replace(0,np.nan)*100
+    lo14=f.low.rolling(14).min(); hi14=f.high.rolling(14).max()
+    f["stoch_k"]=(c-lo14)/(hi14-lo14).replace(0,np.nan)*100; f["stoch_d"]=f["stoch_k"].rolling(3).mean()
+    typical=(f.high+f.low+c)/3; raw_money=typical*f.volume; flow=typical.diff()
+    positive=raw_money.where(flow>0,0).rolling(14).sum(); negative=raw_money.where(flow<0,0).rolling(14).sum()
+    f["mfi"]=100-100/(1+positive/negative.replace(0,np.nan))
+    f["obv"]=(np.sign(c.diff()).fillna(0)*f.volume).cumsum()
+    mf_multiplier=((2*c-f.high-f.low)/(f.high-f.low).replace(0,np.nan)).fillna(0)
+    f["cmf20"]=(mf_multiplier*f.volume).rolling(20).sum()/f.volume.rolling(20).sum().replace(0,np.nan)
+    f["donchian_high"]=f.high.rolling(20).max().shift(1); f["donchian_low"]=f.low.rolling(20).min().shift(1)
     d = c.diff(); up=d.clip(lower=0).ewm(alpha=1/14,adjust=False).mean()
     dn=(-d.clip(upper=0)).ewm(alpha=1/14,adjust=False).mean()
     f["rsi"] = 100-100/(1+up/dn.replace(0,np.nan))
@@ -699,6 +714,19 @@ def score_side(f: pd.DataFrame, side: str):
     volume_climax_reversal_pts=(15 if climax else 0)+(5 if (c.close>c.ema20 if long else c.close<c.ema20) else 0)+(5 if pd.notna(c.adx) and c.adx<25 else 0)
 
     relative_volume_trend_pts=(10 if vol>=1.5 else 0)+(5 if trend else 0)+(5 if (c.close>c.vwap if long else c.close<c.vwap) else 0)+(5 if pd.notna(c.adx) and c.adx>=18 else 0)
+    macd=float(c.get("macd",0)) if pd.notna(c.get("macd",0)) else 0.0
+    macd_signal=float(c.get("macd_signal",0)) if pd.notna(c.get("macd_signal",0)) else 0.0
+    macd_hist=float(c.get("macd_hist",0)) if pd.notna(c.get("macd_hist",0)) else 0.0
+    prior_macd_hist=float(p.get("macd_hist",0)) if pd.notna(p.get("macd_hist",0)) else 0.0
+    mfi=float(c.get("mfi",50)) if pd.notna(c.get("mfi",50)) else 50.0
+    cmf=float(c.get("cmf20",0)) if pd.notna(c.get("cmf20",0)) else 0.0
+    obv_now=float(c.get("obv",0)) if pd.notna(c.get("obv",0)) else 0.0
+    obv_prior=float(f.obv.iloc[-6]) if "obv" in f.columns and pd.notna(f.obv.iloc[-6]) else obv_now
+    donch_high=c.get("donchian_high",np.nan); donch_low=c.get("donchian_low",np.nan)
+    macd_momentum_pts=(15 if ((macd>macd_signal and macd_hist>0) if long else (macd<macd_signal and macd_hist<0)) else 0)+(5 if (macd_hist>prior_macd_hist if long else macd_hist<prior_macd_hist) else 0)+(5 if trend else 0)
+    money_flow_confirmation_pts=(10 if ((mfi>=55 and cmf>0) if long else (mfi<=45 and cmf<0)) else 0)+(8 if ((obv_now>obv_prior if long else obv_now<obv_prior)) else 0)+(7 if (c.close>c.vwap if long else c.close<c.vwap) else 0)
+    donchian_breakout_pts=(15 if ((pd.notna(donch_high) and c.close>donch_high) if long else (pd.notna(donch_low) and c.close<donch_low)) else 0)+(5 if vol>=1.25 else 0)+(5 if trend else 0)
+    trend_strength_adx_pts=(10 if pd.notna(c.adx) and c.adx>=20 else 0)+(8 if trend else 0)+(7 if (c.ema20>p.ema20 if long else c.ema20<p.ema20) else 0)
 
     # Turtle Soup: sweep a prior 20-bar extreme and close back inside it.
     turtle_soup = bool((c.low < c.prior_lo and c.close > c.prior_lo and c.close > c.open) if long else (c.high > c.prior_hi and c.close < c.prior_hi and c.close < c.open))
@@ -743,6 +771,10 @@ def score_side(f: pd.DataFrame, side: str):
     absorption_exhaustion_pts=(15 if absorption else 0)+(5 if (c.close>c.ema20 if long else c.close<c.ema20) else 0)+(5 if pd.notna(c.adx) and c.adx<30 else 0)
 
     return {
+        "macd_momentum": clip(macd_momentum_pts),
+        "money_flow_confirmation": clip(money_flow_confirmation_pts),
+        "donchian_breakout": clip(donchian_breakout_pts),
+        "trend_strength_adx": clip(trend_strength_adx_pts),
         "trend_pullback": clip(trend_pts),
         "vwap_reclaim": clip(vwap_pts),
         "breakout_volume": clip(breakout_pts),
@@ -823,7 +855,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             third=active_scores[2] if len(active_scores)>2 else 0.0
             score=round((0.70*best+0.20*second+0.10*third)/25*100)
             # Multi-timeframe agreement adds a modest confluence adjustment, not a strategy label.
-            higher=[frames[x].iloc[-1] for x in ("15m","1h","4h") if x in frames and x != tf and frames[x] is not None]
+            higher=[frames[x].iloc[-1] for x in ("15m","1h","4h","1d","1w") if x in frames and x != tf and frames[x] is not None]
             if higher:
                 agree=sum((r.close>r.ema20 if side in ("BUY","LONG") else r.close<r.ema20) for r in higher)
                 score=max(0,min(100,score + round((agree/len(higher)-.5)*10)))
@@ -859,7 +891,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 "change_4h_pct":(float(frames["4h"].iloc[-1].close)/float(frames["4h"].iloc[-2].close)-1)*100 if frames.get("4h") is not None else None,
                 "change_24h_pct":ch24,"quote_volume_24h":qvol,"spread_bps":spread,
                 "funding_pct":premium_rate,"next_funding_time":premium.get("nextFundingTime") if premium else None,"mark_price":mark,"index_price":index,"basis_pct":basis,
-                "taker_buy_ratio":float(last.buyratio) if pd.notna(last.buyratio) else None,"rsi":float(last.rsi) if pd.notna(last.rsi) else None,"adx":float(last.adx) if pd.notna(last.adx) else None,"atr_pct":float(last.atr)/entry*100 if entry else None,
+                "taker_buy_ratio":float(last.buyratio) if pd.notna(last.buyratio) else None,"rsi":float(last.rsi) if pd.notna(last.rsi) else None,"adx":float(last.adx) if pd.notna(last.adx) else None,"atr_pct":float(last.atr)/entry*100 if entry else None,"indicators":{k:(float(last.get(k,np.nan)) if pd.notna(last.get(k,np.nan)) else None) for k in ("ema9","ema20","ema50","macd","macd_signal","macd_hist","bb_upper","bb_mid","bb_lower","bb_width_pct","stoch_k","stoch_d","mfi","obv","cmf20","donchian_high","donchian_low","vwap","atr","adx","rsi","cvd")},
                 "open_interest":None,"open_interest_notional":None,"oi_change_5m_pct":oi_change,"updated_at":int(time.time()*1000)
             })
     return out

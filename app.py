@@ -359,7 +359,8 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
         if invalid:
             raise HTTPException(400,"Inactive or unsupported pair(s): "+", ".join(invalid[:10]))
     min_score=max(0,min(100,int(payload.get("min_score",65)))); capital=max(1.0,float(payload.get("capital",1000)))
-    risk_pct=max(.05,min(2.0,float(payload.get("risk_pct",.5)))); leverage=1
+    risk_pct=max(.05,min(2.0,float(payload.get("risk_pct",.5))))
+    leverage=max(1,min(50,int(payload.get("leverage",1)))) if mode=="Futures" else 1
     global V2_ACTIVE_SESSION
     state=_v2_state(session)
     now_ms=int(time.time()*1000)
@@ -444,7 +445,7 @@ def start_public_market_streams():
     # candles recover during a Binance REST IP ban using the live ticker cache.
     def bootstrap_candles():
         import candle_streams
-        timeframes=["1m","5m","15m","1h","4h"]
+        timeframes=["1m","3m","5m","15m","1h","4h","1d","1w"]
         for mode in ("Spot","Futures"):
             for attempt in range(24):
                 try:
