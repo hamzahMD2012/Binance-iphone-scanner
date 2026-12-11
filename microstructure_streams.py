@@ -13,8 +13,8 @@ MAX_SYMBOLS = 24
 TRADE_RETENTION_MS = 60 * 60 * 1000
 LOCK = threading.RLock()
 STATE = {
-    "Spot": {"connected": False, "channels": {}, "symbols": [], "depth": {}, "trades": {}, "updated_at": None, "error": None},
-    "Futures": {"connected": False, "channels": {}, "symbols": [], "depth": {}, "trades": {}, "updated_at": None, "liquidations": deque(maxlen=5000), "error": None},
+    "Spot": {"connected": False, "channels": {}, "symbols": [], "depth": {}, "trades": {}, "updated_at": None, "started_at": None, "error": None},
+    "Futures": {"connected": False, "channels": {}, "symbols": [], "depth": {}, "trades": {}, "updated_at": None, "started_at": None, "liquidations": deque(maxlen=5000), "error": None},
 }
 CONFIG: dict[str, dict[str, Any]] = {}
 THREADS: dict[tuple[str, str], threading.Thread] = {}
@@ -35,6 +35,8 @@ def _process(mode: str, data: Any):
     now = _now_ms()
     with LOCK:
         state = STATE[mode]
+        if state.get("started_at") is None:
+            state["started_at"] = now
         if event == "depthUpdate" and symbol:
             bids = data.get("b") or data.get("bids") or []
             asks = data.get("a") or data.get("asks") or []
@@ -208,7 +210,9 @@ def _profile(rows, window_ms: int):
     selected = [(ts, price, qty, signed) for ts, price, qty, signed in rows if ts >= now - window_ms]
     if not selected:
         return {"trades": 0, "volume": 0, "buy_volume": 0, "sell_volume": 0, "delta": 0,
-                "delta_pct": 0, "poc": None, "vah": None, "val": None, "bins": []}
+                "delta_pct": 0, "poc": None, "vah": None, "val": None, "bins": [],
+                "window_ms": window_ms, "coverage_ms": 0, "observed_window_pct": 0,
+                "latest_trade_age_ms": None, "sample_complete": False}
     low = min(x[1] for x in selected)
     high = max(x[1] for x in selected)
     width = max((high - low) / 48, max(high, 1) * 1e-8)
@@ -233,11 +237,15 @@ def _profile(rows, window_ms: int):
             break
     value_prices = [x["price"] for x in included]
     poc = ordered[0]["price"] if ordered else None
+    coverage_ms=max(0,selected[-1][0]-selected[0][0])
+    observed_pct=min(100.0,coverage_ms/window_ms*100) if window_ms else 0.0
     return {"trades": len(selected), "volume": total, "buy_volume": buy, "sell_volume": sell,
             "delta": buy - sell, "delta_pct": ((buy - sell) / total * 100) if total else 0,
             "poc": poc, "vah": max(value_prices) if value_prices else None,
             "val": min(value_prices) if value_prices else None,
-            "bins": sorted([{"price": x["price"], "volume": x["volume"]} for x in ordered[:12]], key=lambda x: x["price"])}
+            "bins": sorted([{"price": x["price"], "volume": x["volume"]} for x in ordered[:12]], key=lambda x: x["price"]),
+            "window_ms": window_ms, "coverage_ms": coverage_ms, "observed_window_pct": round(observed_pct,1),
+            "latest_trade_age_ms": max(0,now-selected[-1][0]), "sample_complete": observed_pct >= 95.0}
 
 def snapshot(mode: str, symbol: str):
     if mode not in ("Spot", "Futures"):
@@ -249,6 +257,7 @@ def snapshot(mode: str, symbol: str):
         depth = state["depth"].get(symbol)
         rows = list(state["trades"].get(symbol, []))
         liquidations = list(state.get("liquidations", [])) if mode == "Futures" else []
+        feed_started_at = state.get("started_at")
         connected = bool(state["connected"])
         error = state["error"]
         symbols = list(state["symbols"])
@@ -271,12 +280,18 @@ def snapshot(mode: str, symbol: str):
     wall_ask = max(asks, key=lambda x: x[1]) if asks else None
     profile15 = _profile(rows, 15 * 60 * 1000)
     profile60 = _profile(rows, 60 * 60 * 1000)
-    liq15 = [x for x in liquidations if x["symbol"] == symbol and x["ts"] >= now - 15 * 60 * 1000]
+    liq_cutoff=now-15*60*1000
+    liq15 = [x for x in liquidations if x["symbol"] == symbol and x["ts"] >= liq_cutoff]
     liq_buy = sum(x["notional"] for x in liq15 if x["side"] == "BUY")
     liq_sell = sum(x["notional"] for x in liq15 if x["side"] == "SELL")
+    liq_coverage_ms=max(0,now-max(liq_cutoff,int(feed_started_at or now)))
+    liq_buffer_capped=(mode=="Futures" and len(liquidations)>=5000)
     return {
         "status": "ok", "mode": mode, "symbol": symbol, "connected": connected,
         "depth_age_ms": now - int(depth["updated_at"]), "trade_count_60m": profile60["trades"],
+        "trade_buffer_capped": len(rows)>=30000, "trade_buffer_capacity":30000,
+        "trade_coverage_15m_pct":profile15["observed_window_pct"],
+        "trade_coverage_60m_pct":profile60["observed_window_pct"],
         "book": {"bid_qty_top20": bid_qty, "ask_qty_top20": ask_qty,
                  "imbalance_pct": ((bid_qty - ask_qty) / total * 100) if total else 0,
                  "weighted_imbalance_pct": ((weighted_bid - weighted_ask) / weighted_total * 100) if weighted_total else 0,
@@ -285,7 +300,11 @@ def snapshot(mode: str, symbol: str):
                  "largest_ask_wall": {"price": wall_ask[0], "qty": wall_ask[1]} if wall_ask else None},
         "volume_profile_15m": profile15, "volume_profile_60m": profile60,
         "liquidations_15m": {"buy_side_notional": liq_buy, "sell_side_notional": liq_sell,
-                             "events": len(liq15), "total_notional": liq_buy + liq_sell} if mode == "Futures" else None,
+                             "events": len(liq15), "total_notional": liq_buy + liq_sell,
+                             "observed_feed_coverage_ms":liq_coverage_ms,
+                             "buffer_capped":liq_buffer_capped,
+                             "sample_complete":liq_coverage_ms>=15*60*1000 and not liq_buffer_capped,
+                             "note":"Force-order events are Binance liquidation snapshots, not a complete liquidation tape."} if mode == "Futures" else None,
         "source": "Binance public WebSocket", "read_only": True, "error": error,
     }
 
