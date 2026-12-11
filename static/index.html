@@ -75,8 +75,7 @@ function applyRestAvailability(blocked,detail){
 }
 async function pollRestHealth(){try{const r=await fetch('/api/v2/rest-health',{cache:'no-store'}),j=await r.json(),el=$('restFeedState');if(!el)return;if(j.blocked){const mins=Math.ceil((j.retry_in_seconds||0)/60);el.className='feedbad';el.textContent='REST PAUSED · HTTP '+j.status+' · '+mins+' min remaining · full scans unavailable';applyRestAvailability(true,j);}else{el.className='feedok';el.textContent='REST available · full scans can start (subject to Binance response)';applyRestAvailability(false,j);}}catch(e){const el=$('restFeedState');if(el){el.className='feedwarn';el.textContent='REST health check unavailable';}}}
 pollRestHealth();setInterval(pollRestHealth,5000);
-document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x===b));document.querySelectorAll('.page').forEach(x=>x.classList.toggle('hidden',x.id!==b.dataset.tab))});
-document.querySelector('[data-tab="bullseye"]').addEventListener('click',refreshBullseye);
+document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x===b));document.querySelectorAll('.page').forEach(x=>x.classList.toggle('hidden',x.id!==b.dataset.tab));if(b.dataset.tab==='bullseye'){refreshBullseye();clearInterval(bullTimer);bullTimer=setInterval(()=>{if(!document.getElementById('bullseye').classList.contains('hidden'))refreshBullseye()},3000)}else clearInterval(bullTimer)});
 function tfs(){return [...document.querySelectorAll('.tf:checked')].map(x=>x.value)}function setups(){let cls=$('mode').value==='Futures'?'.futuresStrategy:checked':'.spotStrategy:checked';return [...document.querySelectorAll(cls)].map(x=>x.value)}
 let activeUniverse=[],selectedPairSet=null;
 function selectedPairPayload(){if(selectedPairSet===null)return null;return [...selectedPairSet]}
@@ -130,36 +129,23 @@ function renderBull(rows){let min=+$('bullMin').value,spmax=+$('bullSpread').val
 // Restore an in-progress server-side scan after an iPhone/browser refresh.
 // The status endpoints are local-only and do not make additional Binance requests.
 async function restoreActiveScan(){
-  for(const session of ['full-spot','full-futures','bull-spot','bull-futures']){
+  for(const session of ['full-spot','full-futures']){
     try{
       const r=await fetch('/api/v2/scan/status?session='+encodeURIComponent(session),{cache:'no-store'});
       if(!r.ok)continue;
       const j=await r.json();
       if(!j.running)continue;
-      if(session.startsWith('full-')){
-        $('mode').value=session.endsWith('futures')?'Futures':'Spot';
-        $('mode').onchange();
-        $('scanAllBtn').disabled=true;
-        $('scanAllBtn').textContent='Scan already running';
-        $('stopScanBtn').disabled=false;
-        $('scanStatus').textContent='Reconnected to the active full-market scan.';
-        $('processed').textContent=(j.progress||0)+'/'+(j.total||0);
-        if(j.signals)renderSignals(j.signals);
-        clearInterval(scanTimer);
-        scanTimer=setInterval(pollScan,2000);
-        pollScan();
-      }else{
-        $('bullMode').value=session.endsWith('futures')?'Futures':'Spot';
-        $('bullMode').onchange();
-        $('bullStart').disabled=true;
-        $('bullStart').textContent='Bullseye scan already running';
-        $('bullStop').disabled=false;
-        $('bullStatus').textContent='Reconnected to the active Bullseye scan.';
-        if(j.signals)renderBull(j.signals);
-        clearInterval(bullTimer);
-        bullTimer=setInterval(pollBull,2000);
-        pollBull();
-      }
+      $('mode').value=session.endsWith('futures')?'Futures':'Spot';
+      $('mode').onchange();
+      $('scanAllBtn').disabled=true;
+      $('scanAllBtn').textContent='Scan already running';
+      $('stopScanBtn').disabled=false;
+      $('scanStatus').textContent='Reconnected to the active full-market scan.';
+      $('processed').textContent=(j.progress||0)+'/'+(j.total||0);
+      if(j.signals)renderSignals(j.signals);
+      clearInterval(scanTimer);
+      scanTimer=setInterval(pollScan,2000);
+      pollScan();
       syncScannerLight();
       return;
     }catch(e){}
