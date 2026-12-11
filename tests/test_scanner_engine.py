@@ -36,7 +36,7 @@ class PairSelectionTests(unittest.TestCase):
     @patch("scanner_engine.snapshot")
     @patch("scanner_engine.get_json")
     @patch("scanner_engine.universe", return_value=["BTCUSDT", "ETHUSDT", "SOLUSDT"])
-    def test_selected_pairs_limit_scan_without_changing_universe(self, mock_universe, mock_snapshot, mock_get_json, mock_ws, mock_scan):
+    def test_selected_pairs_limit_scan_without_changing_universe(self, mock_universe, mock_get_json, mock_snapshot, mock_ws, mock_scan):
         mock_snapshot.return_value = (
             {s: {"lastPrice": 1, "quoteVolume": 1000000} for s in ["BTCUSDT", "ETHUSDT", "SOLUSDT"]},
             {s: {"bidPrice": 1, "askPrice": 1.001} for s in ["BTCUSDT", "ETHUSDT", "SOLUSDT"]},
