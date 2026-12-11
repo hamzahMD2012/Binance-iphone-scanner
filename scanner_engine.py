@@ -934,12 +934,21 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         LIVE_CONTEXT[mode] = {"quote":quote,"timeframes":list(timeframes),"strategies":list(strategies),"capital":capital,"risk_pct":risk_pct,"leverage":leverage,"min_score":min_score,"ticks":{s:dict(ticks[s]) for s in candidates},"books":{s:dict(books[s]) for s in candidates},"premiums":{s:dict(premiums.get(s,{}) or {}) for s in candidates},"oi_changes":{},"symbols":list(candidates)}
     # Rank candle subscriptions by 24h quote volume. Scan scoring below is limited to
     # fresh candles in this bounded WebSocket subset; no per-symbol kline REST fallback.
+    stream_timeframes=list(dict.fromkeys(list(timeframes)+["1h","4h"]))
     try:
         import candle_streams
         priorities={s:float(ticks[s].get("quoteVolume",0) or 0) for s in candidates}
-        candle_streams.subscribe_universe(mode,candidates,timeframes,priorities)
+        candle_coverage=candle_streams.subscribe_universe(mode,candidates,stream_timeframes,priorities)
+        covered=set(candle_coverage or [])
+        candidates=[s for s in candidates if s in covered]
     except Exception:
-        pass
+        candidates=[]
+    with LIVE_CONTEXT_LOCK:
+        if mode in LIVE_CONTEXT:
+            LIVE_CONTEXT[mode]["symbols"]=list(candidates)
+            LIVE_CONTEXT[mode]["ticks"]={s:dict(ticks[s]) for s in candidates}
+            LIVE_CONTEXT[mode]["books"]={s:dict(books[s]) for s in candidates}
+            LIVE_CONTEXT[mode]["premiums"]={s:dict(premiums.get(s,{}) or {}) for s in candidates}
     results=[]
     # Open-interest history is REST-only. Restrict it to the 24 most liquid
     # Futures candidates; the rest of the scan remains WebSocket-candle based.
@@ -947,6 +956,27 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     def work(sym):
         if cancel_check and cancel_check(): return []
         actual_quote=next((q for q in ("USDT","USDC","USD") if sym.endswith(q)),quote)
+        # Cold-start recovery: seed only the bounded WebSocket candle-coverage
+        # set, using the shared weighted REST controller. The circuit breaker,
+        # cache and global per-instance scheduler remain mandatory.
+        import candle_streams
+        base,path=(FUT,"/fapi/v1/klines") if mode=="Futures" else (SPOT,"/api/v3/klines")
+        for tf in stream_timeframes:
+            if cancel_check and cancel_check(): return []
+            if tf not in TIMEFRAMES: continue
+            cached=candle_streams.get_rows(mode,sym,tf)
+            if cached and len(cached)>=55 and candle_streams.is_fresh(mode,sym,tf):
+                continue
+            try:
+                history=get_json(base+path,{"symbol":sym,"interval":tf,"limit":100},cache_ttl=0)
+                if history and len(history)>=55:
+                    candle_streams.seed(mode,sym,tf,history)
+                    candle_streams.mark_seeded(mode,sym,tf)
+            except BinanceRestBlocked:
+                raise
+            except Exception:
+                # A failed timeframe remains unscored; never substitute stale data.
+                continue
         oi_change=None; oi_value=None
         if mode=="Futures" and sym in oi_priority and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal")):
             try:
@@ -1022,8 +1052,8 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 pass
     results.sort(key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)
     scan_error=next((x["error"] for x in results if x.get("error") and "Binance REST" in x["error"]),None)
-    return {"mode":mode,"quote_asset":quote,"total_pairs":len(pairs),"universe_pairs":universe_count,
-            "selected_pairs":len(pairs),"processed":done,"signals":results,"error":scan_error,
+    return {"mode":mode,"quote_asset":quote,"total_pairs":len(candidates),"universe_pairs":universe_count,
+            "selected_pairs":len(candidates),"requested_pairs":len(pairs),"candle_coverage_pairs":len(candidates),"discovered_pairs":universe_count,"processed":done,"signals":results,"error":scan_error,
             "generated_at":int(time.time()*1000)}
 
 def live_prices(mode: str):

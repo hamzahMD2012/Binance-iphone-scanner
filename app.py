@@ -412,9 +412,12 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
             if V2_ACTIVE_SESSION == session: V2_ACTIVE_SESSION = None
             V2_CANCEL_EVENTS.pop(session, None)
         raise
+    stream_timeframes=set(tfs)|{"1h","4h"}
+    coverage_limit=max(1,900//len(stream_timeframes))
     return {"started":True,"mode":mode,"session":session,"quote_asset":quote,"timeframes":tfs,"strategies":strategies,
             "selected_pairs":len(selected_symbols) if selected_symbols is not None else None,
-            "message":"Scanning the selected active pairs." if selected_symbols is not None else "Scanning all active pairs in this market."}
+            "candle_coverage_limit":coverage_limit,
+            "message":f"Scanning up to {coverage_limit} highest-volume candle-covered pairs; remaining discovered pairs are not fully candle-scored."}
 @app.post("/api/v2/scan/stop")
 def v2_scan_stop(payload: dict):
     session=str(payload.get("session",""))
