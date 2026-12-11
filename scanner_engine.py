@@ -14,7 +14,7 @@ SPOT = "https://api.binance.com"
 FUT = "https://fapi.binance.com"
 QUOTES = {"USDT", "USDC", "USD"}
 TIMEFRAMES = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "1d", "1w"}
-STRATEGIES = {"trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion", "anchored_vwap", "oi_price_confirmation", "funding_extreme_reversal", "opening_range_breakout", "rsi_reset_continuation", "bollinger_squeeze", "support_rejection", "volume_climax_reversal", "relative_volume_trend", "turtle_soup", "equal_level_sweep", "cvd_divergence", "breaker_block", "mitigation_block", "premium_discount", "absorption_exhaustion", "oi_acceleration", "oi_flush_reversal"}
+STRATEGIES = {"macd_momentum", "money_flow_confirmation", "donchian_breakout", "trend_strength_adx", "trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion", "anchored_vwap", "oi_price_confirmation", "funding_extreme_reversal", "opening_range_breakout", "rsi_reset_continuation", "bollinger_squeeze", "support_rejection", "volume_climax_reversal", "relative_volume_trend", "turtle_soup", "equal_level_sweep", "cvd_divergence", "breaker_block", "mitigation_block", "premium_discount", "absorption_exhaustion", "oi_acceleration", "oi_flush_reversal"}
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.1"})
 CACHE: dict[tuple[str,str], tuple[float,list[str]]] = {}
@@ -714,6 +714,10 @@ def score_side(f: pd.DataFrame, side: str):
     volume_climax_reversal_pts=(15 if climax else 0)+(5 if (c.close>c.ema20 if long else c.close<c.ema20) else 0)+(5 if pd.notna(c.adx) and c.adx<25 else 0)
 
     relative_volume_trend_pts=(10 if vol>=1.5 else 0)+(5 if trend else 0)+(5 if (c.close>c.vwap if long else c.close<c.vwap) else 0)+(5 if pd.notna(c.adx) and c.adx>=18 else 0)
+    macd_momentum_pts=(15 if ((c.macd>c.macd_signal and c.macd_hist>0) if long else (c.macd<c.macd_signal and c.macd_hist<0)) else 0)+(5 if (c.macd_hist>p.macd_hist if long else c.macd_hist<p.macd_hist) else 0)+(5 if trend else 0)
+    money_flow_confirmation_pts=(10 if ((c.mfi>=55 and c.cmf20>0) if long else (c.mfi<=45 and c.cmf20<0)) else 0)+(8 if ((c.obv>f.obv.iloc[-6] if long else c.obv<f.obv.iloc[-6])) else 0)+(7 if (c.close>c.vwap if long else c.close<c.vwap) else 0)
+    donchian_breakout_pts=(15 if ((c.close>c.donchian_high) if long else (c.close<c.donchian_low)) else 0)+(5 if vol>=1.25 else 0)+(5 if trend else 0)
+    trend_strength_adx_pts=(10 if pd.notna(c.adx) and c.adx>=20 else 0)+(8 if trend else 0)+(7 if (c.ema20>p.ema20 if long else c.ema20<p.ema20) else 0)
 
     # Turtle Soup: sweep a prior 20-bar extreme and close back inside it.
     turtle_soup = bool((c.low < c.prior_lo and c.close > c.prior_lo and c.close > c.open) if long else (c.high > c.prior_hi and c.close < c.prior_hi and c.close < c.open))
@@ -758,6 +762,10 @@ def score_side(f: pd.DataFrame, side: str):
     absorption_exhaustion_pts=(15 if absorption else 0)+(5 if (c.close>c.ema20 if long else c.close<c.ema20) else 0)+(5 if pd.notna(c.adx) and c.adx<30 else 0)
 
     return {
+        "macd_momentum": clip(macd_momentum_pts),
+        "money_flow_confirmation": clip(money_flow_confirmation_pts),
+        "donchian_breakout": clip(donchian_breakout_pts),
+        "trend_strength_adx": clip(trend_strength_adx_pts),
         "trend_pullback": clip(trend_pts),
         "vwap_reclaim": clip(vwap_pts),
         "breakout_volume": clip(breakout_pts),
@@ -838,7 +846,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             third=active_scores[2] if len(active_scores)>2 else 0.0
             score=round((0.70*best+0.20*second+0.10*third)/25*100)
             # Multi-timeframe agreement adds a modest confluence adjustment, not a strategy label.
-            higher=[frames[x].iloc[-1] for x in ("15m","1h","4h") if x in frames and x != tf and frames[x] is not None]
+            higher=[frames[x].iloc[-1] for x in ("15m","1h","4h","1d","1w") if x in frames and x != tf and frames[x] is not None]
             if higher:
                 agree=sum((r.close>r.ema20 if side in ("BUY","LONG") else r.close<r.ema20) for r in higher)
                 score=max(0,min(100,score + round((agree/len(higher)-.5)*10)))
