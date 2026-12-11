@@ -1,6 +1,6 @@
 """Conservative read-only Binance kline streams.
 One connection and at most 900 streams per market process. Streams prioritize
-highest 24h quote-volume symbols; the full scanner retains REST fallback coverage.
+highest 24h quote-volume symbols; scans seed only this bounded coverage set.
 """
 from __future__ import annotations
 import json, threading, time, random
@@ -41,6 +41,11 @@ def seed(mode: str,symbol: str,tf: str,rows: list[list[Any]]) -> None:
   for row in rows:
    if row and len(row)>=12: by_time[int(row[0])]=list(row[:12])
   CACHE[key]=[by_time[k] for k in sorted(by_time)][-MAX_ROWS:]
+
+def mark_seeded(mode: str,symbol: str,tf: str) -> None:
+ """Treat a rate-limited REST history seed as fresh until live kline updates take over."""
+ with LOCK:
+  LAST_WS[(mode,symbol,tf)]=int(time.time()*1000)
 
 def get_rows(mode: str,symbol: str,tf: str):
  with LOCK:
@@ -122,10 +127,10 @@ def subscribe_universe(mode: str,symbols: list[str],timeframes: list[str],priori
  ranked=core+sorted(remaining,key=lambda x:float((priorities or {}).get(x,0) or 0),reverse=True)
  selected=ranked[:max(1,MAX_STREAMS//len(tfs))]
  streams=[f"{sym.lower()}@kline_{tf}" for sym in selected for tf in tfs]
- if not streams: return
+ if not streams: return []
  with LOCK:
   old=CONFIG.get(mode); signature=tuple(streams)
-  if old and old["signature"]==signature: return
+  if old and old["signature"]==signature: return list(selected)
   version=old["version"]+1 if old else 1
   CONFIG[mode]={"streams":streams,"version":version,"signature":signature}
   STATUS[mode].update(connections=1,streams=len(streams),coverage_symbols=len(selected),error=None)
@@ -138,6 +143,7 @@ def subscribe_universe(mode: str,symbols: list[str],timeframes: list[str],priori
    if sock is not None:
     try: sock.close()
     except Exception: pass
+ return list(selected)
 
 
 def symbols_from_live_feed(feed: dict, max_age_ms: int = 60_000):
@@ -163,11 +169,11 @@ def subscribe_from_live_feed(mode: str, feed: dict, timeframes: list[str]):
  symbols,priorities=symbols_from_live_feed(feed)
  if not symbols:
   return {"started":False,"reason":"no_recent_ticker_symbols"}
- subscribe_universe(mode,symbols,timeframes,priorities)
- return {"started":True,"symbols_seen":len(symbols),"coverage_symbols":min(len(symbols),max(1,MAX_STREAMS//len([x for x in timeframes if x in ALLOWED_TFS]))),"streams":min(len(symbols),max(1,MAX_STREAMS//len([x for x in timeframes if x in ALLOWED_TFS])))*len([x for x in timeframes if x in ALLOWED_TFS]),"source":"public_websocket","rest_requests":0}
+ selected=subscribe_universe(mode,symbols,timeframes,priorities)
+ return {"started":bool(selected),"symbols_seen":len(symbols),"coverage_symbols":len(selected),"streams":len(selected)*len([x for x in timeframes if x in ALLOWED_TFS]),"source":"public_websocket","rest_requests":0,"selected_symbols":selected}
 
 def health(mode: str):
  with LOCK:
   result=dict(STATUS[mode])
-  result["coverage_policy"]="Top 24h quote-volume symbols; 900 streams maximum per market process"
+  result["coverage_policy"]="Highest 24h quote-volume symbols; 900 streams maximum per market process; candle history is seeded on scan start"
   return result
