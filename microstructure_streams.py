@@ -13,12 +13,12 @@ MAX_SYMBOLS = 24
 TRADE_RETENTION_MS = 60 * 60 * 1000
 LOCK = threading.RLock()
 STATE = {
-    "Spot": {"connected": False, "symbols": [], "depth": {}, "trades": {}, "updated_at": None, "error": None},
-    "Futures": {"connected": False, "symbols": [], "depth": {}, "trades": {}, "liquidations": deque(maxlen=5000), "updated_at": None, "error": None},
+    "Spot": {"connected": False, "channels": {}, "symbols": [], "depth": {}, "trades": {}, "updated_at": None, "error": None},
+    "Futures": {"connected": False, "channels": {}, "symbols": [], "depth": {}, "trades": {}, "updated_at": None, "liquidations": deque(maxlen=5000), "error": None},
 }
 CONFIG: dict[str, dict[str, Any]] = {}
-THREADS: dict[str, threading.Thread] = {}
-SOCKETS: dict[str, Any] = {}
+THREADS: dict[tuple[str, str], threading.Thread] = {}
+SOCKETS: dict[tuple[str, str], Any] = {}
 
 def _now_ms():
     return int(time.time() * 1000)
@@ -39,15 +39,15 @@ def _process(mode: str, data: Any):
             bids = data.get("b") or data.get("bids") or []
             asks = data.get("a") or data.get("asks") or []
             try:
-                bid_levels = [[float(x[0]), float(x[1])] for x in bids if float(x[1]) > 0]
-                ask_levels = [[float(x[0]), float(x[1])] for x in asks if float(x[1]) > 0]
-                state["depth"][symbol] = {"bids": bid_levels, "asks": ask_levels, "updated_at": now}
+                bid_levels = [[float(x[0]), float(x[1])] for x in bids if len(x) >= 2 and float(x[1]) > 0]
+                ask_levels = [[float(x[0]), float(x[1])] for x in asks if len(x) >= 2 and float(x[1]) > 0]
+                if bid_levels and ask_levels:
+                    state["depth"][symbol] = {"bids": bid_levels, "asks": ask_levels, "updated_at": now}
             except (TypeError, ValueError, IndexError):
                 pass
         elif event == "aggTrade" and symbol:
             try:
                 price, qty = float(data["p"]), float(data["q"])
-                # m=true means the buyer was maker, so the aggressive side was sell.
                 signed_qty = -qty if bool(data.get("m")) else qty
                 rows = state["trades"].setdefault(symbol, deque(maxlen=30000))
                 rows.append((int(data.get("T") or data.get("E") or now), price, qty, signed_qty))
@@ -65,45 +65,47 @@ def _process(mode: str, data: Any):
                 if liq_symbol and price > 0 and qty > 0:
                     STATE["Futures"]["liquidations"].append({
                         "ts": int(order.get("T") or data.get("T") or now),
-                        "symbol": liq_symbol,
-                        "side": str(order.get("S") or "UNKNOWN").upper(),
-                        "price": price,
-                        "qty": qty,
-                        "notional": price * qty,
+                        "symbol": liq_symbol, "side": str(order.get("S") or "UNKNOWN").upper(),
+                        "price": price, "qty": qty, "notional": price * qty,
                     })
             except (TypeError, ValueError):
                 pass
         state["updated_at"] = now
 
-def _worker(mode: str):
-    base = "wss://data-stream.binance.vision/stream" if mode == "Spot" else "wss://fstream.binance.com/market/stream"
+def _worker(mode: str, channel: str):
+    if mode == "Spot":
+        base = "wss://data-stream.binance.vision/stream"
+    elif channel == "public":
+        base = "wss://fstream.binance.com/public/stream"
+    else:
+        base = "wss://fstream.binance.com/market/stream"
     backoff = 5
+    key = (mode, channel)
     while True:
         with LOCK:
             cfg = CONFIG.get(mode)
-            streams = list(cfg["streams"]) if cfg else []
+            streams = list(cfg["channels"].get(channel, [])) if cfg else []
             version = cfg["version"] if cfg else 0
         if not streams or websocket is None:
             time.sleep(3)
             continue
         app = None
-        opened = False
         def on_open(ws):
-            nonlocal opened, backoff
+            nonlocal backoff
             backoff = 5
-            opened = True
             with LOCK:
-                STATE[mode]["connected"] = True
-                STATE[mode]["error"] = None
+                state = STATE[mode]
+                state["channels"][channel] = True
+                required = list(CONFIG.get(mode, {}).get("channels", {}).keys())
+                state["connected"] = bool(required) and all(state["channels"].get(x, False) for x in required)
+                state["error"] = None
             ws.send(json.dumps({"method": "SUBSCRIBE", "params": streams, "id": 8101}))
         def on_message(_ws, message):
             try:
                 obj = json.loads(message)
                 stream = obj.get("stream") if isinstance(obj, dict) else None
                 payload = obj.get("data", obj) if isinstance(obj, dict) else obj
-                # Binance partial-depth snapshots carry lastUpdateId/bids/asks
-                # but omit event type and symbol; recover both from the wrapper.
-                if isinstance(payload, dict) and stream and "@depth" in stream:
+                if isinstance(payload, dict) and stream and "@depth" in stream and not payload.get("e"):
                     payload = dict(payload)
                     payload["e"] = "depthUpdate"
                     payload["s"] = stream.split("@", 1)[0].upper()
@@ -115,20 +117,26 @@ def _worker(mode: str):
                 STATE[mode]["error"] = str(error)[:200]
         def on_close(_ws, _code, _message):
             with LOCK:
-                STATE[mode]["connected"] = False
+                state = STATE[mode]
+                state["channels"][channel] = False
+                required = list(CONFIG.get(mode, {}).get("channels", {}).keys())
+                state["connected"] = bool(required) and all(state["channels"].get(x, False) for x in required)
         try:
             app = websocket.WebSocketApp(base, on_open=on_open, on_message=on_message,
                                          on_error=on_error, on_close=on_close)
             with LOCK:
-                SOCKETS[mode] = app
-            app.run_forever(reconnect=0)
+                SOCKETS[key] = app
+            app.run_forever(ping_interval=0, ping_timeout=None, reconnect=0)
         except Exception as exc:
             with LOCK:
                 STATE[mode]["error"] = str(exc)[:200]
         with LOCK:
-            if SOCKETS.get(mode) is app:
-                SOCKETS.pop(mode, None)
-            STATE[mode]["connected"] = False
+            if SOCKETS.get(key) is app:
+                SOCKETS.pop(key, None)
+            state = STATE[mode]
+            state["channels"][channel] = False
+            required = list(CONFIG.get(mode, {}).get("channels", {}).keys())
+            state["connected"] = bool(required) and all(state["channels"].get(x, False) for x in required)
             changed = bool(CONFIG.get(mode) and CONFIG[mode]["version"] != version)
         if changed:
             backoff = 1
@@ -149,46 +157,58 @@ def subscribe_from_feed(mode: str, feed: dict, max_symbols: int = MAX_SYMBOLS):
             volume = float(item.get("quote_volume_24h") or 0)
         except (TypeError, ValueError):
             volume = 0
-        # Match the scanner's supported quote universe only. Exclude BUSD,
-        # which would otherwise be mistaken for a USD-quoted market by suffix.
         supported_quote = symbol.endswith(("USDT", "USDC", "USD")) and not symbol.endswith("BUSD")
         if symbol and supported_quote and volume > 0:
             ranked.append((volume, symbol))
     symbols = [s for _, s in sorted(ranked, reverse=True)[:max(1, min(int(max_symbols), MAX_SYMBOLS))]]
     if not symbols:
-        return {"started": False, "reason": "no_recent_ticker_symbols"}
-    streams = []
-    for symbol in symbols:
-        streams.extend([f"{symbol.lower()}@depth20@100ms", f"{symbol.lower()}@aggTrade"])
-    if mode == "Futures":
-        streams.append("!forceOrder@arr")
-    signature = tuple(streams)
+        return {"started": False, "reason": "no_recent_supported_quote_symbols"}
+    depth_streams = [f"{s.lower()}@depth20@100ms" for s in symbols]
+    trade_streams = [f"{s.lower()}@aggTrade" for s in symbols]
+    if mode == "Spot":
+        channels = {"default": depth_streams + trade_streams}
+    else:
+        # USD-M Futures separates depth onto /public and trades/liquidations onto /market.
+        channels = {"public": depth_streams, "market": trade_streams + ["!forceOrder@arr"]}
+    signature = tuple((name, tuple(values)) for name, values in sorted(channels.items()))
     with LOCK:
         old = CONFIG.get(mode)
         if old and old["signature"] == signature:
-            return {"started": True, "symbols": len(symbols), "streams": len(streams), "unchanged": True}
+            return {"started": True, "symbols": len(symbols), "streams": sum(map(len, channels.values())), "unchanged": True}
         version = old["version"] + 1 if old else 1
-        CONFIG[mode] = {"streams": streams, "signature": signature, "version": version}
+        CONFIG[mode] = {"channels": channels, "signature": signature, "version": version}
         STATE[mode]["symbols"] = symbols
-        thread = THREADS.get(mode)
-        if thread is None or not thread.is_alive():
-            thread = threading.Thread(target=_worker, args=(mode,), name=f"microstructure-{mode.lower()}", daemon=True)
-            THREADS[mode] = thread
-            thread.start()
-        else:
-            sock = SOCKETS.get(mode)
-            if sock is not None:
+        STATE[mode]["channels"] = {name: False for name in channels}
+        for channel in channels:
+            key = (mode, channel)
+            thread = THREADS.get(key)
+            if thread is None or not thread.is_alive():
+                thread = threading.Thread(target=_worker, args=(mode, channel),
+                                          name=f"microstructure-{mode.lower()}-{channel}", daemon=True)
+                THREADS[key] = thread
+                thread.start()
+            else:
+                sock = SOCKETS.get(key)
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+        for key, sock in list(SOCKETS.items()):
+            if key[0] == mode and key[1] not in channels and sock is not None:
                 try:
                     sock.close()
                 except Exception:
                     pass
-    return {"started": True, "symbols": len(symbols), "streams": len(streams), "source": "public_websocket", "rest_requests": 0}
+    return {"started": True, "symbols": len(symbols), "streams": sum(map(len, channels.values())),
+            "channels": list(channels), "source": "public_websocket", "rest_requests": 0}
 
 def _profile(rows, window_ms: int):
     now = _now_ms()
     selected = [(ts, price, qty, signed) for ts, price, qty, signed in rows if ts >= now - window_ms]
     if not selected:
-        return {"trades": 0, "volume": 0, "delta": 0, "poc": None, "vah": None, "val": None, "bins": []}
+        return {"trades": 0, "volume": 0, "buy_volume": 0, "sell_volume": 0, "delta": 0,
+                "delta_pct": 0, "poc": None, "vah": None, "val": None, "bins": []}
     low = min(x[1] for x in selected)
     high = max(x[1] for x in selected)
     width = max((high - low) / 48, max(high, 1) * 1e-8)
@@ -272,7 +292,8 @@ def snapshot(mode: str, symbol: str):
 def health(mode: str):
     with LOCK:
         state = STATE[mode]
-        return {"connected": bool(state["connected"]), "symbols": len(state["symbols"]),
-                "subscribed_symbols": list(state["symbols"]), "updated_at": state["updated_at"],
-                "error": state["error"], "stream_count": len(CONFIG.get(mode, {}).get("streams", [])),
+        return {"connected": bool(state["connected"]), "channels": dict(state["channels"]),
+                "symbols": len(state["symbols"]), "subscribed_symbols": list(state["symbols"]),
+                "updated_at": state["updated_at"], "error": state["error"],
+                "stream_count": sum(len(x) for x in CONFIG.get(mode, {}).get("channels", {}).values()),
                 "source": "public_websocket", "rest_requests": 0}
