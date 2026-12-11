@@ -941,11 +941,14 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     except Exception:
         pass
     results=[]
+    # Open-interest history is REST-only. Restrict it to the 24 most liquid
+    # Futures candidates; the rest of the scan remains WebSocket-candle based.
+    oi_priority = set(sorted(candidates, key=lambda s: float(ticks[s].get("quoteVolume", 0) or 0), reverse=True)[:24])
     def work(sym):
         if cancel_check and cancel_check(): return []
         actual_quote=next((q for q in ("USDT","USDC","USD") if sym.endswith(q)),quote)
         oi_change=None; oi_value=None
-        if mode=="Futures" and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal")):
+        if mode=="Futures" and sym in oi_priority and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal")):
             try:
                 oi=get_json(FUT+"/fapi/v1/openInterest",{"symbol":sym},cache_ttl=60)
                 oi_value=float(oi.get("openInterest",0))
