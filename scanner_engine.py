@@ -13,7 +13,7 @@ import requests
 SPOT = "https://api.binance.com"
 FUT = "https://fapi.binance.com"
 QUOTES = {"USDT", "USDC", "USD"}
-TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h", "2h", "4h"}
+TIMEFRAMES = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "1d", "1w"}
 STRATEGIES = {"trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion", "anchored_vwap", "oi_price_confirmation", "funding_extreme_reversal", "opening_range_breakout", "rsi_reset_continuation", "bollinger_squeeze", "support_rejection", "volume_climax_reversal", "relative_volume_trend", "turtle_soup", "equal_level_sweep", "cvd_divergence", "breaker_block", "mitigation_block", "premium_discount", "absorption_exhaustion", "oi_acceleration", "oi_flush_reversal"}
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.1"})
@@ -538,6 +538,21 @@ def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_res
     if len(f) < 50: return None
     c = f.close
     for n in (9,20,50): f[f"ema{n}"] = c.ewm(span=n, adjust=False).mean()
+    # Professional technical-analysis context derived from public OHLCV (not order-book/footprint data).
+    e12=c.ewm(span=12,adjust=False).mean(); e26=c.ewm(span=26,adjust=False).mean()
+    f["macd"]=e12-e26; f["macd_signal"]=f["macd"].ewm(span=9,adjust=False).mean(); f["macd_hist"]=f["macd"]-f["macd_signal"]
+    bb_mid=c.rolling(20).mean(); bb_sd=c.rolling(20).std()
+    f["bb_mid"]=bb_mid; f["bb_upper"]=bb_mid+2*bb_sd; f["bb_lower"]=bb_mid-2*bb_sd
+    f["bb_width_pct"]=(f["bb_upper"]-f["bb_lower"])/bb_mid.replace(0,np.nan)*100
+    lo14=f.low.rolling(14).min(); hi14=f.high.rolling(14).max()
+    f["stoch_k"]=(c-lo14)/(hi14-lo14).replace(0,np.nan)*100; f["stoch_d"]=f["stoch_k"].rolling(3).mean()
+    typical=(f.high+f.low+c)/3; raw_money=typical*f.volume; flow=typical.diff()
+    positive=raw_money.where(flow>0,0).rolling(14).sum(); negative=raw_money.where(flow<0,0).rolling(14).sum()
+    f["mfi"]=100-100/(1+positive/negative.replace(0,np.nan))
+    f["obv"]=(np.sign(c.diff()).fillna(0)*f.volume).cumsum()
+    mf_multiplier=((2*c-f.high-f.low)/(f.high-f.low).replace(0,np.nan)).fillna(0)
+    f["cmf20"]=(mf_multiplier*f.volume).rolling(20).sum()/f.volume.rolling(20).sum().replace(0,np.nan)
+    f["donchian_high"]=f.high.rolling(20).max().shift(1); f["donchian_low"]=f.low.rolling(20).min().shift(1)
     d = c.diff(); up=d.clip(lower=0).ewm(alpha=1/14,adjust=False).mean()
     dn=(-d.clip(upper=0)).ewm(alpha=1/14,adjust=False).mean()
     f["rsi"] = 100-100/(1+up/dn.replace(0,np.nan))
@@ -859,7 +874,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 "change_4h_pct":(float(frames["4h"].iloc[-1].close)/float(frames["4h"].iloc[-2].close)-1)*100 if frames.get("4h") is not None else None,
                 "change_24h_pct":ch24,"quote_volume_24h":qvol,"spread_bps":spread,
                 "funding_pct":premium_rate,"next_funding_time":premium.get("nextFundingTime") if premium else None,"mark_price":mark,"index_price":index,"basis_pct":basis,
-                "taker_buy_ratio":float(last.buyratio) if pd.notna(last.buyratio) else None,"rsi":float(last.rsi) if pd.notna(last.rsi) else None,"adx":float(last.adx) if pd.notna(last.adx) else None,"atr_pct":float(last.atr)/entry*100 if entry else None,
+                "taker_buy_ratio":float(last.buyratio) if pd.notna(last.buyratio) else None,"rsi":float(last.rsi) if pd.notna(last.rsi) else None,"adx":float(last.adx) if pd.notna(last.adx) else None,"atr_pct":float(last.atr)/entry*100 if entry else None,"indicators":{k:(float(last[k]) if pd.notna(last[k]) else None) for k in ("ema9","ema20","ema50","macd","macd_signal","macd_hist","bb_upper","bb_mid","bb_lower","bb_width_pct","stoch_k","stoch_d","mfi","obv","cmf20","donchian_high","donchian_low","vwap","atr","adx","rsi","cvd")},
                 "open_interest":None,"open_interest_notional":None,"oi_change_5m_pct":oi_change,"updated_at":int(time.time()*1000)
             })
     return out
