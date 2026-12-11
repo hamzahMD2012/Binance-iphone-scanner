@@ -26,6 +26,12 @@ class ScoringTests(unittest.TestCase):
             self.assertTrue(all(0 <= value <= 25 for value in scores.values()))
             self.assertEqual(scores["anchored_vwap"], 0.0)
 
+    def test_normalized_score_does_not_depend_on_selected_strategy_count(self):
+        self.assertEqual(scanner_engine.normalize_strategy_score([25]), 100)
+        self.assertEqual(scanner_engine.normalize_strategy_score([25, 0]), 78)
+        self.assertEqual(scanner_engine.normalize_strategy_score([25, 25, 25]), 100)
+        self.assertEqual(scanner_engine.normalize_strategy_score([]), 0)
+
     def test_futures_directions_match_spot_directional_logic(self):
         self.assertEqual(score_side(self.frame,"LONG"),score_side(self.frame,"BUY"))
         self.assertEqual(score_side(self.frame,"SHORT"),score_side(self.frame,"SELL"))
