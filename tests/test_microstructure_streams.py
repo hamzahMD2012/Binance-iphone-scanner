@@ -30,5 +30,16 @@ class MicrostructureSafetyTests(unittest.TestCase):
         self.assertEqual(item["notional"],300)
         self.assertEqual(item["side"],"SELL")
 
+    def test_trade_profile_reports_observed_coverage_not_assumed_full_window(self):
+        now=feed._now_ms()
+        rows=[(now-60_000,100,1,1),(now,101,1,1)]
+        profile=feed._profile(rows,15*60*1000)
+        self.assertEqual(profile["trades"],2)
+        self.assertLess(profile["observed_window_pct"],20)
+        self.assertFalse(profile["sample_complete"])
+
+    def test_futures_liquidation_buffer_capacity_is_bounded(self):
+        self.assertEqual(feed.STATE["Futures"]["liquidations"].maxlen,5000)
+
 if __name__ == "__main__":
     unittest.main()
