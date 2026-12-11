@@ -973,6 +973,9 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             qty=min(qty,max_notional/entry if entry else 0.0)
             notional=qty*entry
             actual_risk=qty*dist
+            sizing_applicable=not (mode=="Spot" and side=="SELL")
+            if not sizing_applicable:
+                qty=None; notional=None; actual_risk=None
             components={k:round(parts[k],1) for k in selected}
             # A minimum liquidity and spread penalty prevents thin markets ranking too highly.
             liquidity_penalty=0
@@ -985,7 +988,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             trigger_options=[]
             for strategy in selected:
                 is_triggered,reason=entry_trigger(f,side,strategy)
-                if is_triggered:
+                if is_triggered and float(parts.get(strategy,0))>0:
                     trigger_options.append((float(parts.get(strategy,0)),strategy,reason))
             if trigger_options:
                 _,best_strategy,trigger_reason=max(trigger_options,key=lambda x:(x[0],x[1]))
@@ -1028,6 +1031,8 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 "execution_supported": True,"signal_note":"Bearish Spot SELL/exit signal; it does not open a short position." if mode=="Spot" and side=="SELL" else None,
                 "price":price,"signal_close":signal_close,"entry":entry,"entry_vs_signal_close_pct":((entry/signal_close-1)*100) if signal_close else None,"stop":stop,"target1":tp1,"target2":tp2,
                 "qty_est":qty,"notional_est":notional,"risk_usdt":actual_risk,"risk_cap_usdt":risk_cap,
+                "sizing_applicable":sizing_applicable,
+                "position_action":"EXIT_OR_AVOID_ONLY" if mode=="Spot" and side=="SELL" else "HYPOTHETICAL_POSITION_SIZE",
                 "margin_est":notional/leverage if mode=="Futures" and leverage else notional,
                 "margin_estimate_note":"Initial-margin approximation only; maintenance tiers, fees and actual liquidation price are not modeled." if mode=="Futures" else None,
                 "liquidation_price_estimate":None,
