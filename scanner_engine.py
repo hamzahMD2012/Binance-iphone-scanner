@@ -27,7 +27,7 @@ REQUEST_METRICS = {"sent": 0, "cache_hits": 0, "blocked_before_send": 0, "networ
 NEXT_REQUEST_AT = 0.0
 RATE_LIMIT_UNTIL = 0.0
 LAST_WEIGHT_HEADERS = {}
-TARGET_WEIGHT_PER_MINUTE = 600  # conservative combined Spot + USD-M budget per Render instance
+TARGET_WEIGHT_PER_MINUTE = 120  # hard conservative combined Spot + USD-M budget per Render instance; shared egress may include other services
 HTTP_CACHE: dict[tuple[str,str], tuple[float,Any]] = {}
 HTTP_CACHE_LOCK = threading.Lock()
 HTTP_CACHE_MAX = 6000
@@ -477,18 +477,18 @@ def universe(mode: str, quote: str):
     key = (mode, quote); now = time.time()
     with CACHE_LOCK:
         hit = CACHE.get(key)
-        if hit and now-hit[0] < 1800: return list(hit[1])
+        if hit and now-hit[0] < 21600: return list(hit[1])
     if quote == "ALL":
         assets = ("USDT","USDC","USD") if mode == "Spot" else ("USDT","USDC")
         pairs = sorted(set(sym for asset in assets for sym in universe(mode,asset)))
     elif mode == "Spot":
-        data = get_json(SPOT + "/api/v3/exchangeInfo", cache_ttl=1800)
+        data = get_json(SPOT + "/api/v3/exchangeInfo", cache_ttl=21600)
         pairs = [x["symbol"] for x in data.get("symbols", [])
                  if x.get("status") == "TRADING" and x.get("quoteAsset") == quote
                  and x.get("isSpotTradingAllowed", True)
                  and not any(x.get("baseAsset","").endswith(s) for s in ("UP","DOWN","BULL","BEAR"))]
     else:
-        data = get_json(FUT + "/fapi/v1/exchangeInfo", cache_ttl=1800)
+        data = get_json(FUT + "/fapi/v1/exchangeInfo", cache_ttl=21600)
         pairs = [x["symbol"] for x in data.get("symbols", [])
                  if x.get("status") == "TRADING" and x.get("contractType") == "PERPETUAL"
                  and x.get("quoteAsset") == quote]
@@ -499,14 +499,14 @@ def universe(mode: str, quote: str):
 def snapshot(mode: str):
     base = FUT if mode == "Futures" else SPOT
     path = "/fapi/v1" if mode == "Futures" else "/api/v3"
-    tick = get_json(base + path + "/ticker/24hr", cache_ttl=15)
-    book = get_json(base + path + "/ticker/bookTicker", cache_ttl=15)
+    tick = get_json(base + path + "/ticker/24hr", cache_ttl=60)
+    book = get_json(base + path + "/ticker/bookTicker", cache_ttl=60)
     ticks = {x["symbol"]: x for x in tick}
     books = {x["symbol"]: x for x in book}
     premiums = {}
     if mode == "Futures":
         try:
-            premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex", cache_ttl=15)}
+            premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex", cache_ttl=60)}
         except BinanceRestBlocked:
             raise
         except Exception:
@@ -960,7 +960,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 pass
         with LIVE_CONTEXT_LOCK:
             if mode in LIVE_CONTEXT: LIVE_CONTEXT[mode]["oi_changes"][sym]=oi_change
-        rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score,oi_change)
+        # Normal scans are WebSocket-first: symbols/timeframes without fresh subscribed candles are skipped rather than triggering per-symbol REST klines.\n        rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score,oi_change,allow_rest=False)
         for row in rows:
             if mode=="Futures" and oi_value is not None:
                 row["open_interest"]=oi_value
