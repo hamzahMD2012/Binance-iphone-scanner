@@ -945,7 +945,8 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 oi_flush=oi_change is not None and oi_change<=-1.0 and ((candle_move>0 and side=="LONG") or (candle_move<0 and side=="SHORT"))
                 parts["oi_acceleration"]=25.0 if oi_accel else 0.0
                 parts["oi_flush_reversal"]=25.0 if oi_flush else 0.0
-            selected=[k for k in strategies if k in STRATEGIES]
+            # Deterministic strategy ordering makes tie-breaks reproducible across restarts.
+            selected=sorted({k for k in strategies if k in STRATEGIES})
             if not selected: continue
             # Score the best active playbook first; other selected playbooks add
             # confluence only when they independently produce evidence. This avoids
@@ -981,8 +982,18 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             elif spread>30: liquidity_penalty+=15
             elif spread>15: liquidity_penalty+=7
             score=max(0,min(100,score-liquidity_penalty))
-            best_strategy=next((k for k in selected if float(parts.get(k,0))==best),selected[0])
-            triggered,trigger_reason=entry_trigger(f,side,best_strategy)
+            trigger_options=[]
+            for strategy in selected:
+                is_triggered,reason=entry_trigger(f,side,strategy)
+                if is_triggered:
+                    trigger_options.append((float(parts.get(strategy,0)),strategy,reason))
+            if trigger_options:
+                _,best_strategy,trigger_reason=max(trigger_options,key=lambda x:(x[0],x[1]))
+                triggered=True
+            else:
+                best_strategy=max(selected,key=lambda k:(float(parts.get(k,0)),k))
+                triggered=False
+                trigger_reason=None
             qualified=bool(score>=min_score and triggered)
             setup_state="QUALIFIED" if qualified else "TRIGGERED_LOW_SCORE" if triggered else "ARMED" if score>=max(45,min_score-10) else "WATCH"
             micro_adjustment=0
