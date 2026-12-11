@@ -435,6 +435,7 @@ def v2_scan_status(session: str = "full-spot"):
     state=_v2_state(session)
     with V2_SCAN_LOCK: return dict(state)
 CANDLE_BOOTSTRAP={"Spot":{"status":"waiting","detail":None},"Futures":{"status":"waiting","detail":None}}
+MICROSTRUCTURE_BOOTSTRAP={"Spot":{"status":"waiting","detail":None},"Futures":{"status":"waiting","detail":None}}
 
 @app.on_event("startup")
 def start_public_market_streams():
@@ -469,9 +470,10 @@ def start_public_market_streams():
             for mode in ("Spot", "Futures"):
                 try:
                     feed=market_streams.snapshot(mode)
-                    microstructure_streams.subscribe_from_feed(mode, feed, max_symbols=24)
-                except Exception:
-                    pass
+                    detail=microstructure_streams.subscribe_from_feed(mode, feed, max_symbols=24)
+                    MICROSTRUCTURE_BOOTSTRAP[mode]={"status":"subscribed" if detail.get("started") else "waiting","detail":detail}
+                except Exception as exc:
+                    MICROSTRUCTURE_BOOTSTRAP[mode]={"status":"error","detail":str(exc)[:180]}
             time.sleep(15)
     threading.Thread(target=bootstrap_microstructure,name="microstructure-ws-bootstrap",daemon=True).start()
 
@@ -514,7 +516,8 @@ def v2_feed_health():
     except Exception as exc:
         for mode in ("Spot","Futures"):
             result[mode]["microstructure"]={"error":str(exc)[:180]}
-    return {"source":"public_websocket","read_only":True,"candle_bootstrap":CANDLE_BOOTSTRAP,"feeds":result}
+    return {"source":"public_websocket","read_only":True,"candle_bootstrap":CANDLE_BOOTSTRAP,
+            "microstructure_bootstrap":MICROSTRUCTURE_BOOTSTRAP,"feeds":result}
 
 @app.get("/api/v2/microstructure")
 def v2_microstructure(mode: str = "Spot", symbol: str = "BTCUSDT"):
