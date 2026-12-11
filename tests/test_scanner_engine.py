@@ -51,6 +51,7 @@ class ScoringTests(unittest.TestCase):
         frame.loc[75, "low"] = frame.loc[75, "prior_lo"] - 0.2
         frame.loc[75, "close"] = frame.loc[75, "prior_lo"] + 0.1
         frame.loc[75, "open"] = frame.loc[75, "close"] - 0.1
+        frame.loc[75, "high"] = frame.loc[75, "prior_hi"] - 0.05
         long_score = score_side(frame, "LONG")["failed_breakout"]
         short_score = score_side(frame, "SHORT")["failed_breakout"]
         self.assertGreater(long_score, short_score)
