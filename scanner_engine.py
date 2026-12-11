@@ -592,7 +592,7 @@ def clip(v): return max(0, min(25, float(v)))
 
 def normalize_strategy_score(active_scores):
     """Normalize top-three playbook confluence so score scale is selection-count invariant."""
-    values=sorted((float(v) for v in active_scores if float(v)>0),reverse=True)[:3]
+    values=[float(v) for v in active_scores if float(v)>0][:3]
     if not values:
         return 0
     weights=[0.70,0.20,0.10][:len(values)]
@@ -965,12 +965,13 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             best=active_scores[0] if active_scores else 0.0
             second=active_scores[1] if len(active_scores)>1 else 0.0
             third=active_scores[2] if len(active_scores)>2 else 0.0
-            score=normalize_strategy_score(active_scores)
-            # Multi-timeframe agreement adds a modest confluence adjustment, not a strategy label.
+            # Multi-timeframe agreement is a small, separate adjustment.
             higher=[frames[x].iloc[-1] for x in ("15m","1h","4h","1d","1w") if x in frames and x != tf and frames[x] is not None]
+            mtf_adjustment=0
             if higher:
                 agree=sum((r.close>r.ema20 if side in ("BUY","LONG") else r.close<r.ema20) for r in higher)
-                score=max(0,min(100,score + round((agree/len(higher)-.5)*10)))
+                mtf_adjustment=round((agree/len(higher)-.5)*10)
+            score=max(0,min(100,normalize_strategy_score(active_scores)+mtf_adjustment))
             swing_stop=float(f.low.iloc[-6:].min())-.1*atr if side in ("BUY","LONG") else float(f.high.iloc[-6:].max())+.1*atr
             structure_dist=max(0.0,entry-swing_stop) if side in ("BUY","LONG") else max(0.0,swing_stop-entry)
             dist=max(1.35*atr,structure_dist,entry*.0008)
@@ -1007,6 +1008,9 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 best_strategy=max(selected,key=lambda k:(float(parts.get(k,0)),k))
                 triggered=False
                 trigger_reason=None
+            if triggered:
+                supporting=sorted((float(parts[k]) for k in selected if k!=best_strategy and float(parts.get(k,0))>0),reverse=True)[:2]
+                score=max(0,min(100,normalize_strategy_score([float(parts[best_strategy]),*supporting])+mtf_adjustment-liquidity_penalty))
             qualified=bool(score>=min_score and triggered)
             setup_state="QUALIFIED" if qualified else "TRIGGERED_LOW_SCORE" if triggered else "ARMED" if score>=max(45,min_score-10) else "WATCH"
             micro_adjustment=0
