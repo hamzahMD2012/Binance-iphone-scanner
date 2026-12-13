@@ -10,6 +10,8 @@ import pandas as pd
 import scanner_engine as intraday_engine
 
 SPOT='https://api.binance.com'; FUT='https://fapi.binance.com'
+SIGNAL_TIMEFRAMES={'Intraday':'5m','Scalping':'1m'}
+TIMEFRAME_MS={'1m':60000,'5m':300000,'15m':900000,'1h':3600000,'4h':14400000,'1d':86400000}
 COLS=['open_time','open','high','low','close','volume','close_time','quote_volume','trades','taker_buy_base','taker_buy_quote','ignore']
 
 def fetch_1m(mode,symbol,days,cache_dir):
@@ -235,6 +237,11 @@ def trade_sim(bars,entry_i,side,entry,stop_dist,horizon,fee,slip_bps,capital,ris
     pnl-=fee*(qty*ent+exit_notional)
     return {'side':side,'horizon':horizon,'entry_time':entry_time,'exit_time':exit_time,'entry':ent,'stop':stop,'target1':t1,'target2':t2,'qty':qty,'pnl':pnl,'funding_pnl':funding_pnl,'funding_events':funding_count,'reason':reason}
 
+def is_timeframe_close(signal_time_ms, timeframe_ms):
+    \"\"\"True only when the signal timestamp is exactly a candle-close boundary.\"\"\"
+    return int(signal_time_ms) % int(timeframe_ms) == 0
+
+
 def latest_closed_index(open_times, signal_time_ms, duration_ms):
     """Index of the latest bar whose full duration has elapsed by signal_time_ms."""
     idx=int(np.searchsorted(np.asarray(open_times,dtype=np.int64),int(signal_time_ms),side="right")-1)
@@ -246,7 +253,7 @@ def latest_closed_index(open_times, signal_time_ms, duration_ms):
 def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage,funding_events=None):
     one=resample(raw,'1min'); f1=enrich(one)
     frames={'1m':f1,'5m':enrich(resample(raw,'5min')),'15m':enrich(resample(raw,'15min')),'1h':enrich(resample(raw,'1h')),'4h':enrich(resample(raw,'4h')),'1d':enrich(resample(raw,'1D'))}
-    # Evaluate only at closed 1m bars. Align each timeframe by its latest fully closed bar.
+    # Use 1m data as the execution clock, but evaluate each strategy only at its own signal-timeframe close.\n    # Intraday confirms on 5m close; scalping confirms on 1m close. Higher-timeframe context is always closed.
     maps={k:pd.to_datetime(v.open_time,unit='ms',utc=True).astype('int64').to_numpy()//10**6 for k,v in frames.items()}
     trades=[]; next_free={'Intraday':-1,'Scalping':-1}; sides=['LONG'] if mode=='Spot' else ['LONG','SHORT']
     start_i=2500
@@ -255,7 +262,7 @@ def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage,funding_event
         # higher-timeframe candles are eligible only if their close <= signal_ts.
         ts=int(f1.iloc[i].open_time)
         signal_ts=ts+60000
-        durations={'1d':86400000,'4h':14400000,'1h':3600000,'15m':900000,'5m':300000,'1m':60000}
+        durations=TIMEFRAME_MS
         ix={k:latest_closed_index(maps[k],signal_ts,durations[k]) for k in maps}
         if any(ix[k] < need for k,need in [('1d',50),('4h',50),('1h',50),('15m',30),('5m',30),('1m',30)]):continue
         fs=[frames[k].iloc[:ix[k]+1] for k in ['1d','4h','1h','15m','5m','1m']]
@@ -265,15 +272,16 @@ def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage,funding_event
             for hz,sc,setup,trig in [('Intraday',si,setup_i,ti),('Scalping',ss,setup_s,tsc)]:
                 floor=75 if hz=='Scalping' else 70
                 if sc<floor or not trig or setup=='No clean setup':continue
-                if hz=='Intraday' and ts % 300000 != 0: continue
-                if ts < next_free[hz]: continue
+                signal_tf=SIGNAL_TIMEFRAMES[hz]
+                if not is_timeframe_close(signal_ts,TIMEFRAME_MS[signal_tf]): continue
+                if signal_ts < next_free[hz]: continue
                 # next 1m open is the first executable price after signal close
                 nxt=f1.iloc[i+1]; entry=float(nxt.open)
                 m1=fs[5].iloc[-1]; m5=fs[4].iloc[-1]; m15=fs[3].iloc[-1]
                 dist=max(1.45*float(m1.atr),.50*float(m5.atr)) if hz=='Scalping' else 1.5*float(m15.atr)
                 tr=trade_sim(f1,i+1,side,entry,dist,hz,fee,slip_bps,capital,risk_pct,leverage,funding_events=funding_events)
                 if tr:
-                    tr.update({'mode':mode,'symbol':symbol,'score':sc,'setup':setup}); trades.append(tr); next_free[hz]=tr['exit_time']+60000
+                    tr.update({'mode':mode,'symbol':symbol,'score':sc,'setup':setup,'signal_timeframe':signal_tf,'signal_time':signal_ts}); trades.append(tr); next_free[hz]=tr['exit_time']+60000
     return trades
 
 def summarize(trades, initial_capital=1000):
