@@ -10,6 +10,8 @@ import pandas as pd
 import scanner_engine as intraday_engine
 
 SPOT='https://api.binance.com'; FUT='https://fapi.binance.com'
+SIGNAL_TIMEFRAMES={'Intraday':'5m','Scalping':'1m'}
+TIMEFRAME_MS={'1m':60000,'5m':300000,'15m':900000,'1h':3600000,'4h':14400000,'1d':86400000}
 COLS=['open_time','open','high','low','close','volume','close_time','quote_volume','trades','taker_buy_base','taker_buy_quote','ignore']
 
 def fetch_1m(mode,symbol,days,cache_dir):
@@ -66,8 +68,17 @@ def fetch_1m(mode,symbol,days,cache_dir):
     # Persist only complete minute bars; next run will fetch only the new tail.
     cached.to_csv(path,index=False)
     expected=int((end-start)//60000)
-    if len(cached)<expected*0.985:
-        raise RuntimeError(f'Incomplete {mode} {symbol} history: {len(cached):,}/{expected:,} expected minutes. Cached partial data retained; do not run a partial backtest.')
+    # Refuse gaps: a percentage threshold can hide long missing intervals.
+    times=cached.open_time.astype('int64').to_numpy()
+    if len(times)!=expected or (len(times)>1 and not np.all(np.diff(times)==60000)):
+        missing=max(0,expected-len(times))
+        gaps=int(np.count_nonzero(np.diff(times)!=60000)) if len(times)>1 else 0
+        raise RuntimeError(
+            f'Incomplete/non-contiguous {mode} {symbol} history: '
+            f'{len(times):,}/{expected:,} expected minutes; '
+            f'{missing:,} missing rows, {gaps:,} internal gaps. '
+            'Cached data retained; refusing to run a partial backtest.'
+        )
     return cached
 
 
@@ -181,7 +192,7 @@ def trade_sim(bars,entry_i,side,entry,stop_dist,horizon,fee,slip_bps,capital,ris
     t2=entry+stop_dist*r2 if side=='LONG' else entry-stop_dist*r2
     # 50% at T1; remainder at T2 or stop. Use next-bar open for entry and adverse slippage.
     slip=slip_bps/10000; ent=entry*(1+slip if side=='LONG' else 1-slip)
-    half=qty*.5; rem=qty; pnl=0; exit_notional=0.0; exit_time=None; reason='TIME'; t1_time=None
+    half=qty*.5; rem=qty; pnl=0; exit_notional=0.0; exit_time=None; reason='TIME'; t1_time=None; target1_done=False
     maxbars=240 if scalp else 1440
     for j in range(entry_i,min(len(bars),entry_i+maxbars)):
         b=bars.iloc[j]; lo=float(b.low); hi=float(b.high)
@@ -193,10 +204,12 @@ def trade_sim(bars,entry_i,side,entry,stop_dist,horizon,fee,slip_bps,capital,ris
         if stop_hit:
             ex=stop*(1-slip if side=='LONG' else 1+slip)
             pnl += rem*(ex-ent); exit_notional += rem*ex; rem=0; reason='STOP'; exit_time=int(b.open_time); break
-        if rem>0 and t1_hit:
-            if t1_time is None: t1_time=int(b.open_time)
+        if rem>0 and t1_hit and not target1_done:
+            t1_time=int(b.open_time)
             ex=t1*(1-slip if side=='LONG' else 1+slip)
-            pnl += half*(ex-ent); exit_notional += half*ex; rem -= half; reason='T1'
+            close_qty=min(half,rem)
+            pnl += close_qty*(ex-ent); exit_notional += close_qty*ex; rem -= close_qty
+            target1_done=True; reason='T1'
         if rem>0 and t2_hit:
             ex=t2*(1-slip if side=='LONG' else 1+slip)
             pnl += rem*(ex-ent); exit_notional += rem*ex; rem=0; reason='T2'; exit_time=int(b.open_time); break
@@ -224,34 +237,51 @@ def trade_sim(bars,entry_i,side,entry,stop_dist,horizon,fee,slip_bps,capital,ris
     pnl-=fee*(qty*ent+exit_notional)
     return {'side':side,'horizon':horizon,'entry_time':entry_time,'exit_time':exit_time,'entry':ent,'stop':stop,'target1':t1,'target2':t2,'qty':qty,'pnl':pnl,'funding_pnl':funding_pnl,'funding_events':funding_count,'reason':reason}
 
+def is_timeframe_close(signal_time_ms, timeframe_ms):
+    """True only when the signal timestamp is exactly a candle-close boundary."""
+    return int(signal_time_ms) % int(timeframe_ms) == 0
+
+
+def latest_closed_index(open_times, signal_time_ms, duration_ms):
+    """Index of the latest bar whose full duration has elapsed by signal_time_ms."""
+    last_eligible_open=int(signal_time_ms)-int(duration_ms)
+    idx=int(np.searchsorted(np.asarray(open_times,dtype=np.int64),last_eligible_open,side="right")-1)
+    return idx if idx>=0 else -1
+
+
 def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage,funding_events=None):
     one=resample(raw,'1min'); f1=enrich(one)
     frames={'1m':f1,'5m':enrich(resample(raw,'5min')),'15m':enrich(resample(raw,'15min')),'1h':enrich(resample(raw,'1h')),'4h':enrich(resample(raw,'4h')),'1d':enrich(resample(raw,'1D'))}
-    # Evaluate only at closed 1m bars. Align each timeframe by its latest fully closed bar.
+    # Use 1m data as the execution clock, but evaluate each strategy only at its own signal-timeframe close.
+    # Intraday confirms on 5m close; scalping confirms on 1m close. Higher-timeframe context is always closed.
     maps={k:pd.to_datetime(v.open_time,unit='ms',utc=True).astype('int64').to_numpy()//10**6 for k,v in frames.items()}
     trades=[]; next_free={'Intraday':-1,'Scalping':-1}; sides=['LONG'] if mode=='Spot' else ['LONG','SHORT']
     start_i=2500
     for i in range(start_i,len(f1)-2):
+        # i is the just-completed 1m candle. Evaluate at its close boundary;
+        # higher-timeframe candles are eligible only if their close <= signal_ts.
         ts=int(f1.iloc[i].open_time)
-        ix={k:int(np.searchsorted(maps[k],ts,side='right')-1) for k in maps}
+        signal_ts=ts+60000
+        durations=TIMEFRAME_MS
+        ix={k:latest_closed_index(maps[k],signal_ts,durations[k]) for k in maps}
         if any(ix[k] < need for k,need in [('1d',50),('4h',50),('1h',50),('15m',30),('5m',30),('1m',30)]):continue
         fs=[frames[k].iloc[:ix[k]+1] for k in ['1d','4h','1h','15m','5m','1m']]
-        # avoid lookahead: resampled candle timestamp is its opening time, and must have closed by ts
-        if any(int(fs[n].iloc[-1].open_time)+dur>ts for n,dur in enumerate([86400000,14400000,3600000,900000,300000,60000])):continue
+        if any(ix[k]<0 for k in durations):continue
         for side in sides:
             (si,setup_i,ti),(ss,setup_s,tsc)=score(side,mode,fs)
             for hz,sc,setup,trig in [('Intraday',si,setup_i,ti),('Scalping',ss,setup_s,tsc)]:
                 floor=75 if hz=='Scalping' else 70
                 if sc<floor or not trig or setup=='No clean setup':continue
-                if hz=='Intraday' and ts % 300000 != 0: continue
-                if ts < next_free[hz]: continue
+                signal_tf=SIGNAL_TIMEFRAMES[hz]
+                if not is_timeframe_close(signal_ts,TIMEFRAME_MS[signal_tf]): continue
+                if signal_ts < next_free[hz]: continue
                 # next 1m open is the first executable price after signal close
                 nxt=f1.iloc[i+1]; entry=float(nxt.open)
                 m1=fs[5].iloc[-1]; m5=fs[4].iloc[-1]; m15=fs[3].iloc[-1]
                 dist=max(1.45*float(m1.atr),.50*float(m5.atr)) if hz=='Scalping' else 1.5*float(m15.atr)
                 tr=trade_sim(f1,i+1,side,entry,dist,hz,fee,slip_bps,capital,risk_pct,leverage,funding_events=funding_events)
                 if tr:
-                    tr.update({'mode':mode,'symbol':symbol,'score':sc,'setup':setup}); trades.append(tr); next_free[hz]=tr['exit_time']+60000
+                    tr.update({'mode':mode,'symbol':symbol,'score':sc,'setup':setup,'signal_timeframe':signal_tf,'signal_time':signal_ts}); trades.append(tr); next_free[hz]=tr['exit_time']+60000
     return trades
 
 def summarize(trades, initial_capital=1000):

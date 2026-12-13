@@ -44,15 +44,16 @@ def detect_smc(frame: pd.DataFrame) -> dict:
     recent_high = next(((i, p) for i, p in reversed(highs) if i < len(f)-1), None)
     recent_low = next(((i, p) for i, p in reversed(lows) if i < len(f)-1), None)
     events = []
-    if recent_high and c[-1] > recent_high[1]:
-        events.append({"type": "Bullish BOS", "level": float(recent_high[1]), "status": "Close confirmed"})
-    if recent_low and c[-1] < recent_low[1]:
-        events.append({"type": "Bearish BOS", "level": float(recent_low[1]), "status": "Close confirmed"})
-    if not events and len(c) > 2:
-        if recent_high and c[-2] <= recent_high[1] and c[-1] > recent_high[1]:
-            events.append({"type": "Bullish CHoCH", "level": float(recent_high[1]), "status": "Close confirmed"})
-        elif recent_low and c[-2] >= recent_low[1] and c[-1] < recent_low[1]:
-            events.append({"type": "Bearish CHoCH", "level": float(recent_low[1]), "status": "Close confirmed"})
+    # A break against the established swing direction is a change of character;
+    # a break in the direction of that structure is a break of structure.
+    bullish_break = bool(recent_high and c[-1] > recent_high[1])
+    bearish_break = bool(recent_low and c[-1] < recent_low[1])
+    if bullish_break:
+        event_type = "Bullish CHoCH" if structure == "Bearish structure" else "Bullish BOS"
+        events.append({"type": event_type, "level": float(recent_high[1]), "status": "Close confirmed"})
+    if bearish_break:
+        event_type = "Bearish CHoCH" if structure == "Bullish structure" else "Bearish BOS"
+        events.append({"type": event_type, "level": float(recent_low[1]), "status": "Close confirmed"})
 
     fvgs = []
     for i in range(max(1, len(f)-65), len(f)-2):
