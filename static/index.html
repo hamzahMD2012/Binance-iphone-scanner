@@ -53,6 +53,9 @@
   .tab{padding:9px 10px;font-size:11px}
 }
 
+
+/* Keep swipe navigation smooth on touch devices. */
+@media(max-width:759px){.tabs{scroll-behavior:smooth;overscroll-behavior-x:contain}.tablewrap{overscroll-behavior-x:contain}}
 </style></head><body><div class="wrap"><header class="top"><div class="brand"><div class="logo">B</div><div><h1>Binance Scanner</h1><div class="sub">FULL-MARKET · INTRADAY · SPOT + FUTURES</div></div></div><div style="display:flex;align-items:center;gap:12px"><div class="scan-indicator" id="scannerIndicator" data-state="idle" role="status" aria-live="polite"><span class="scan-led"></span><span id="scannerIndicatorText">SCANNER IDLE</span></div><div class="pill">● READ-ONLY</div></div></header>
 <div class="notice">Market analysis only. No API keys, account access, order placement, or margin changes. Scores are technical confluence scores—not probabilities of profit.</div><div class="feedhealth" id="feedHealth"><div class="feeditem"><b>Spot public feed</b><span id="spotFeedState" class="feedwarn">Checking connection…</span></div><div class="feeditem"><b>USD-M Futures public feed</b><span id="futuresFeedState" class="feedwarn">Checking connection…</span></div><div class="feeditem" style="grid-column:1/-1"><b>Binance REST scan access</b><span id="restFeedState" class="feedwarn">Checking restriction status…</span></div></div>
 <nav class="tabs"><button class="tab active" data-tab="scanner">Market Scanner</button><button class="tab" data-tab="bullseye">🎯 GPT Bullseye</button><button class="tab" data-tab="backtest">Backtesting</button><button class="tab" data-tab="calculators">Calculators</button><button class="tab" data-tab="settings">Settings</button></nav>
