@@ -210,12 +210,7 @@ def api_symbols(mode: str = 'Futures', quote_asset: str = 'USDT'):
 
 @app.post('/api/scan/all/start')
 def start_all_market_scan(payload: dict):
-    token = _claim_global_job('legacy-all-market-scan')
-    try:
-        return _start_all_market_scan_reserved(payload, token)
-    except Exception:
-        _release_global_job(token)
-        raise
+    raise HTTPException(410, "Legacy REST-heavy scanner disabled. Use /api/v2/scan/start; it is WebSocket-first and read-only.")
 
 def _start_all_market_scan_reserved(payload: dict, job_token: str):
     if discover_symbols is None: raise HTTPException(503, 'Dynamic symbol discovery unavailable')
@@ -600,11 +595,7 @@ def v2_live_signals(mode: str = "Spot"):
 
 @app.post('/api/scan')
 def api_scan(req:ScanRequest):
-    token = _claim_global_job('legacy-single-scan')
-    try:
-        return _api_scan_reserved(req)
-    finally:
-        _release_global_job(token)
+    raise HTTPException(410, "Legacy per-symbol REST scanner disabled. Use /api/v2/scan/start; legacy REST candle/ticker polling is no longer permitted.")
 
 def _api_scan_reserved(req:ScanRequest):
     if req.mode not in ('Spot','Futures'): raise HTTPException(400,'mode must be Spot or Futures')
