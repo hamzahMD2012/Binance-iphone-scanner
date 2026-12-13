@@ -238,7 +238,7 @@ def trade_sim(bars,entry_i,side,entry,stop_dist,horizon,fee,slip_bps,capital,ris
     return {'side':side,'horizon':horizon,'entry_time':entry_time,'exit_time':exit_time,'entry':ent,'stop':stop,'target1':t1,'target2':t2,'qty':qty,'pnl':pnl,'funding_pnl':funding_pnl,'funding_events':funding_count,'reason':reason}
 
 def is_timeframe_close(signal_time_ms, timeframe_ms):
-    \"\"\"True only when the signal timestamp is exactly a candle-close boundary.\"\"\"
+    """True only when the signal timestamp is exactly a candle-close boundary."""
     return int(signal_time_ms) % int(timeframe_ms) == 0
 
 
