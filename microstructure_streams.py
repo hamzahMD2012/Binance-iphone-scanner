@@ -128,7 +128,7 @@ def _worker(mode: str, channel: str):
                                          on_error=on_error, on_close=on_close)
             with LOCK:
                 SOCKETS[key] = app
-            app.run_forever(ping_interval=0, ping_timeout=None, reconnect=0)
+            app.run_forever(ping_interval=120, ping_timeout=30, reconnect=0)
         except Exception as exc:
             with LOCK:
                 STATE[mode]["error"] = str(exc)[:200]
@@ -143,8 +143,8 @@ def _worker(mode: str, channel: str):
         if changed:
             backoff = 1
             continue
-        time.sleep(min(backoff, 180) * random.uniform(0.8, 1.2))
-        backoff = min(backoff * 2, 180)
+        time.sleep(min(backoff, 30) * random.uniform(0.8, 1.2))
+        backoff = min(backoff * 2, 30)
 
 def subscribe_from_feed(mode: str, feed: dict, max_symbols: int = MAX_SYMBOLS):
     """Subscribe only to top quote-volume symbols already present in public ticker WS cache."""
