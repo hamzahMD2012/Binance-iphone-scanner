@@ -587,6 +587,67 @@ def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_res
     f["swing_lo"] = f.low.rolling(5).min().shift(1)
     return f
 
+def technical_level_map(f: pd.DataFrame, price: float | None = None) -> dict:
+    """Local OHLCV-only support/resistance clusters and retracement/extension levels."""
+    if f is None or len(f) < 35:
+        return {"available": False, "reason": "Insufficient candle history"}
+    x=f.tail(240).reset_index(drop=True)
+    current=float(price if price and price>0 else x.close.iloc[-1])
+    atr=float(x.atr.iloc[-1]) if "atr" in x and pd.notna(x.atr.iloc[-1]) else current*.005
+    tol=max(current*.0025,atr*.35)
+    candidates=[]
+    for i in range(3,len(x)-3):
+        hi=float(x.high.iloc[i]); lo=float(x.low.iloc[i])
+        wh=x.high.iloc[i-3:i+4]; wl=x.low.iloc[i-3:i+4]
+        if hi>=float(wh.max()) and int((wh==hi).sum())==1:
+            candidates.append({"price":hi,"kind":"resistance","source":"swing pivot","weight":2.0,"index":i})
+        if lo<=float(wl.min()) and int((wl==lo).sum())==1:
+            candidates.append({"price":lo,"kind":"support","source":"swing pivot","weight":2.0,"index":i})
+    for n,label in ((20,"20-bar range"),(50,"50-bar range"),(100,"100-bar range")):
+        z=x.iloc[-n-1:-1] if len(x)>n else x.iloc[:-1]
+        if len(z):
+            candidates.extend([
+                {"price":float(z.low.min()),"kind":"support","source":label,"weight":1.5,"index":len(x)-1},
+                {"price":float(z.high.max()),"kind":"resistance","source":label,"weight":1.5,"index":len(x)-1}])
+    def cluster(kind):
+        raw=sorted((c for c in candidates if c["kind"]==kind),key=lambda q:q["price"])
+        groups=[]
+        for c in raw:
+            if groups and abs(c["price"]-np.mean([v["price"] for v in groups[-1]]))<=tol: groups[-1].append(c)
+            else: groups.append([c])
+        levels=[]
+        for g in groups:
+            p=float(np.average([v["price"] for v in g],weights=[v["weight"] for v in g]))
+            if (kind=="support" and p>current+tol) or (kind=="resistance" and p<current-tol): continue
+            touches=len(g); recency=max(v["index"] for v in g)
+            strength=min(100,round(24+touches*12+max(0,recency-(len(x)-80))*.25))
+            levels.append({"price":p,"strength":strength,"touches":touches,
+                           "sources":sorted(set(v["source"] for v in g)),
+                           "distance_pct":(p/current-1)*100 if current else None})
+        levels.sort(key=lambda q:abs(q["distance_pct"] or 0))
+        return levels[:4]
+    impulse=x.iloc[-101:-1] if len(x)>101 else x.iloc[:-1]
+    lo_i=int(np.argmin(impulse.low.to_numpy())); hi_i=int(np.argmax(impulse.high.to_numpy()))
+    swing_low=float(impulse.low.iloc[lo_i]); swing_high=float(impulse.high.iloc[hi_i])
+    span=max(swing_high-swing_low,1e-12); bullish_impulse=lo_i<hi_i
+    ratios=(("23.6%",.236),("38.2%",.382),("50.0%",.5),("61.8%",.618),("78.6%",.786))
+    fib=[]
+    for label,r in ratios:
+        p=swing_high-span*r if bullish_impulse else swing_low+span*r
+        fib.append({"ratio":label,"price":float(p),"distance_pct":(float(p)/current-1)*100 if current else None,
+                    "zone":"discount retracement" if bullish_impulse else "premium retracement"})
+    extensions=[]
+    for label,r in (("127.2%",1.272),("161.8%",1.618)):
+        p=swing_low+span*r if bullish_impulse else swing_high-span*r
+        extensions.append({"ratio":label,"price":float(p)})
+    return {"available":True,"current_price":current,"atr_tolerance":tol,
+            "support":cluster("support"),"resistance":cluster("resistance"),
+            "fibonacci":{"impulse":"low-to-high" if bullish_impulse else "high-to-low",
+                         "swing_low":swing_low,"swing_high":swing_high,
+                         "retracements":fib,"extensions":extensions},
+            "method":"Confirmed 3+3 fractal pivots clustered with completed 20/50/100-bar extremes; 100-bar range Fibonacci. OHLCV-derived, not order-book liquidity."}
+
+
 def clip(v): return max(0, min(25, float(v)))
 
 
@@ -941,6 +1002,10 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
         except (TypeError,ValueError):
             bid=ask=0.0
         signal_close=float(last.close)
+        from pattern_detector import detect_patterns
+        from smc_detector import detect_smc
+        pattern_data=detect_patterns(f)
+        smc_data=detect_smc(f) if not include_forming else {"available": False, "note": "SMC zones use completed candles only; provisional forming-candle refresh suppressed."}
         for side in sides:
             entry=(ask if side in ("BUY","LONG") and ask>0 else bid if side in ("SELL","SHORT") and bid>0 else signal_close)
             atr=max(float(last.atr),entry*.0005)
@@ -1056,7 +1121,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 "change_4h_pct":(float(frames["4h"].iloc[-1].close)/float(frames["4h"].iloc[-2].close)-1)*100 if frames.get("4h") is not None else None,
                 "change_24h_pct":ch24,"quote_volume_24h":qvol,"spread_bps":spread,
                 "funding_pct":premium_rate,"next_funding_time":premium.get("nextFundingTime") if premium else None,"mark_price":mark,"index_price":index,"basis_pct":basis,
-                "taker_buy_ratio":float(last.buyratio) if pd.notna(last.buyratio) else None,"rsi":float(last.rsi) if pd.notna(last.rsi) else None,"adx":float(last.adx) if pd.notna(last.adx) else None,"atr_pct":float(last.atr)/entry*100 if entry else None,"indicators":{k:(float(last.get(k,np.nan)) if pd.notna(last.get(k,np.nan)) else None) for k in ("ema9","ema20","ema50","macd","macd_signal","macd_hist","bb_upper","bb_mid","bb_lower","bb_width_pct","stoch_k","stoch_d","mfi","obv","cmf20","donchian_high","donchian_low","vwap","atr","adx","rsi","cvd")},
+                "taker_buy_ratio":float(last.buyratio) if pd.notna(last.buyratio) else None,"rsi":float(last.rsi) if pd.notna(last.rsi) else None,"adx":float(last.adx) if pd.notna(last.adx) else None,"atr_pct":float(last.atr)/entry*100 if entry else None,"technical_levels":technical_level_map(f,price),"patterns":pattern_data,"smc":smc_data,"indicators":{k:(float(last.get(k,np.nan)) if pd.notna(last.get(k,np.nan)) else None) for k in ("ema9","ema20","ema50","macd","macd_signal","macd_hist","bb_upper","bb_mid","bb_lower","bb_width_pct","stoch_k","stoch_d","mfi","obv","cmf20","donchian_high","donchian_low","vwap","atr","adx","rsi","cvd")},
                 "open_interest":None,"open_interest_notional":None,"oi_change_5m_pct":oi_change,"updated_at":int(time.time()*1000)
             })
     return out
