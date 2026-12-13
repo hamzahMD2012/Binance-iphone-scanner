@@ -480,6 +480,46 @@ def start_public_market_streams():
             time.sleep(15)
     threading.Thread(target=bootstrap_microstructure,name="microstructure-ws-bootstrap",daemon=True).start()
 
+# One-shot, read-only Binance connectivity check for Singapore staging.
+# Limited to two low-weight public server-time endpoints and throttled per process.
+_BINANCE_CONNECTIVITY_LOCK = threading.Lock()
+_BINANCE_CONNECTIVITY_LAST_RUN = 0.0
+
+@app.get("/api/v2/binance-connectivity")
+def v2_binance_connectivity():
+    global _BINANCE_CONNECTIVITY_LAST_RUN
+    with _BINANCE_CONNECTIVITY_LOCK:
+        now = time.monotonic()
+        remaining = 300 - (now - _BINANCE_CONNECTIVITY_LAST_RUN)
+        if remaining > 0:
+            raise HTTPException(429, f"Diagnostic recently run; retry in {int(remaining) + 1}s.")
+        _BINANCE_CONNECTIVITY_LAST_RUN = now
+
+    checks = {}
+    for market, url in (("spot", SPOT + "/api/v3/time"),
+                        ("futures", FUT + "/fapi/v1/time")):
+        started = time.monotonic()
+        try:
+            response = intraday_engine.SESSION.get(url, timeout=8)
+            checks[market] = {
+                "http_status": response.status_code,
+                "latency_ms": round((time.monotonic() - started) * 1000, 1),
+                "body": response.text[:300],
+                "binance_weight_headers": {
+                    k: v for k, v in response.headers.items()
+                    if k.lower().startswith("x-mbx-used-weight")
+                },
+            }
+        except Exception as exc:
+            checks[market] = {
+                "error": str(exc)[:300],
+                "latency_ms": round((time.monotonic() - started) * 1000, 1),
+            }
+    return {"diagnostic": "read_only_public_time_endpoints",
+            "origin": "this_render_instance",
+            "checks": checks,
+            "note": "Two low-weight GET requests only; no scanner, account, or trading endpoints."}
+
 @app.get("/api/v2/rest-health")
 def v2_rest_health():
     # Local diagnostics only; never makes a Binance request.
