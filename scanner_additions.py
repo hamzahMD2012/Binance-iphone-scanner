@@ -2,13 +2,10 @@
 from __future__ import annotations
 import threading, time
 from typing import Any
-import requests
 import scanner_engine
 
 SPOT = "https://api.binance.com"
 FUTURES = "https://fapi.binance.com"
-SESSION = requests.Session()
-SESSION.headers["User-Agent"] = "ReadOnly-Binance-Mobile-Scanner/1.1"
 CACHE: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
 LOCK = threading.Lock()
 CACHE_SECONDS = 300
@@ -38,9 +35,9 @@ def discover_symbols(mode: str = "Futures", quote_asset: str = "USDT"):
                 continue
             if x.get("isSpotTradingAllowed") is False:
                 continue
-            perms = x.get("permissions")
-            if perms is not None and "SPOT" not in perms:
-                continue
+            # Binance's legacy permissions field may be empty/deprecated.
+            # isSpotTradingAllowed is the explicit Spot eligibility flag and
+            # matches the main scanner universe filter.
             base = x.get("baseAsset", "")
             if any(base.endswith(s) for s in ("UP", "DOWN", "BULL", "BEAR")):
                 continue

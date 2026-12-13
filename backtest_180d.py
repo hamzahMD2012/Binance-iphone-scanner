@@ -14,12 +14,25 @@ COLS=['open_time','open','high','low','close','volume','close_time','quote_volum
 
 def fetch_1m(mode,symbol,days,cache_dir):
     os.makedirs(cache_dir,exist_ok=True); path=os.path.join(cache_dir,f'{mode}_{symbol}_{days}d_1m.csv')
+    end=int(datetime.now(timezone.utc).timestamp()*1000); start=end-days*86400000
     if os.path.exists(path):
-        df=pd.read_csv(path)
-        if len(df)>100: return df
+        try:
+            cached=pd.read_csv(path)
+            if len(cached)>100 and 'open_time' in cached:
+                stamps=pd.to_numeric(cached.open_time,errors='coerce').dropna()
+                # A days-named cache can be stale after yesterday's run or incomplete
+                # after a rate-limit interruption. Reuse only if it spans this request.
+                complete=(not stamps.empty and int(stamps.min())<=start+120_000
+                          and int(stamps.max())>=end-240_000
+                          and len(stamps)>=int(days*1440*.985))
+                if complete:
+                    return cached.sort_values('open_time').drop_duplicates('open_time').reset_index(drop=True)
+        except Exception:
+            pass
+        try: os.remove(path)
+        except OSError: pass
     base=FUT if mode=='Futures' else SPOT
     endpoint='/fapi/v1/klines' if mode=='Futures' else '/api/v3/klines'
-    end=int(datetime.now(timezone.utc).timestamp()*1000); start=end-days*86400000
     limit=1500 if mode=='Futures' else 1000; rows=[]; cursor=start
     while cursor<end:
         # Backtest downloads share the exact same IP-wide scheduler and
@@ -41,6 +54,31 @@ def fetch_1m(mode,symbol,days,cache_dir):
     df=df.sort_values('open_time').reset_index(drop=True)
     df.to_csv(path,index=False)
     return df
+
+def fetch_funding_rates(symbol,days):
+    """Fetch public USD-M funding history, paging to cover up to 365 requested days."""
+    end=int(datetime.now(timezone.utc).timestamp()*1000); start=end-days*86400000
+    rows=[]; cursor=start
+    while cursor<end:
+        batch=intraday_engine.get_json(FUT+"/fapi/v1/fundingRate",
+            {"symbol":symbol,"startTime":cursor,"endTime":end,"limit":1000},
+            timeout=25,cache_ttl=0)
+        if not batch: break
+        valid=[]
+        for item in batch:
+            try:
+                valid.append({"fundingTime":int(item["fundingTime"]),"fundingRate":float(item["fundingRate"])})
+            except (KeyError,TypeError,ValueError):
+                continue
+        if not valid: break
+        rows.extend(valid)
+        next_cursor=max(x["fundingTime"] for x in valid)+1
+        if next_cursor<=cursor: break
+        cursor=next_cursor
+        if len(batch)<1000: break
+    unique={x["fundingTime"]:x for x in rows}
+    return [unique[k] for k in sorted(unique)]
+
 
 def resample(df,rule):
     x=df.copy(); x.index=pd.to_datetime(x.open_time,unit='ms',utc=True)
@@ -106,7 +144,7 @@ def score(side,mode,frames):
     ss=sum([10*a['1H'],15*a['15M'],20*a['5M'],15*ok_s,20*trig_s,5*(pd.notna(m1.vol_x) and m1.vol_x>=1.15),5*fs,10])
     return (min(100,int(si)),setup_i,trig_i),(min(100,int(ss)),setup_s,trig_s)
 
-def trade_sim(bars,entry_i,side,entry,stop_dist,horizon,fee,slip_bps,capital,risk_pct,leverage):
+def trade_sim(bars,entry_i,side,entry,stop_dist,horizon,fee,slip_bps,capital,risk_pct,leverage,funding_events=None):
     scalp=horizon=='Scalping'; stop_dist=max(stop_dist,entry*(.0008 if scalp else .0015)); r2=1.8 if scalp else 2.0
     risk=capital*risk_pct/100; qty=risk/stop_dist
     qty=min(qty,capital/entry) if leverage==1 else min(qty,capital*leverage/entry)
@@ -116,7 +154,7 @@ def trade_sim(bars,entry_i,side,entry,stop_dist,horizon,fee,slip_bps,capital,ris
     t2=entry+stop_dist*r2 if side=='LONG' else entry-stop_dist*r2
     # 50% at T1; remainder at T2 or stop. Use next-bar open for entry and adverse slippage.
     slip=slip_bps/10000; ent=entry*(1+slip if side=='LONG' else 1-slip)
-    half=qty*.5; rem=qty; pnl=0; exit_notional=0.0; exit_time=None; reason='TIME'
+    half=qty*.5; rem=qty; pnl=0; exit_notional=0.0; exit_time=None; reason='TIME'; t1_time=None
     maxbars=240 if scalp else 1440
     for j in range(entry_i,min(len(bars),entry_i+maxbars)):
         b=bars.iloc[j]; lo=float(b.low); hi=float(b.high)
@@ -129,6 +167,7 @@ def trade_sim(bars,entry_i,side,entry,stop_dist,horizon,fee,slip_bps,capital,ris
             ex=stop*(1-slip if side=='LONG' else 1+slip)
             pnl += rem*(ex-ent); exit_notional += rem*ex; rem=0; reason='STOP'; exit_time=int(b.open_time); break
         if rem>0 and t1_hit:
+            if t1_time is None: t1_time=int(b.open_time)
             ex=t1*(1-slip if side=='LONG' else 1+slip)
             pnl += half*(ex-ent); exit_notional += half*ex; rem -= half; reason='T1'
         if rem>0 and t2_hit:
@@ -137,11 +176,28 @@ def trade_sim(bars,entry_i,side,entry,stop_dist,horizon,fee,slip_bps,capital,ris
     if exit_time is None:
         b=bars.iloc[min(len(bars)-1,entry_i+maxbars-1)]; ex=float(b.close)*(1-slip if side=='LONG' else 1+slip)
         pnl += rem*(ex-ent); exit_notional += rem*ex; exit_time=int(b.open_time)
+    # Apply each funding event while the simulated position was open. Positive
+    # funding is paid by longs and received by shorts; negative funding reverses it.
+    funding_pnl=0.0; funding_count=0
+    entry_time=int(bars.iloc[entry_i].open_time)
+    if funding_events and exit_time is not None:
+        bar_times=pd.to_numeric(bars.open_time).to_numpy()
+        for event in funding_events:
+            event_time=int(event["fundingTime"])
+            if not (entry_time < event_time <= int(exit_time)):
+                continue
+            ix=max(0,min(len(bars)-1,int(np.searchsorted(bar_times,event_time,side="right")-1)))
+            mark_price=float(bars.iloc[ix].close)
+            held_qty=half if t1_time is not None and event_time>t1_time else qty
+            direction=-1.0 if side=="LONG" else 1.0
+            funding_pnl += direction*held_qty*mark_price*float(event["fundingRate"])
+            funding_count += 1
+    pnl+=funding_pnl
     # Charge fees on entry and all partial/final exit notionals.
     pnl-=fee*(qty*ent+exit_notional)
-    return {'side':side,'horizon':horizon,'entry_time':int(bars.iloc[entry_i].open_time),'exit_time':exit_time,'entry':ent,'stop':stop,'target1':t1,'target2':t2,'qty':qty,'pnl':pnl,'reason':reason}
+    return {'side':side,'horizon':horizon,'entry_time':entry_time,'exit_time':exit_time,'entry':ent,'stop':stop,'target1':t1,'target2':t2,'qty':qty,'pnl':pnl,'funding_pnl':funding_pnl,'funding_events':funding_count,'reason':reason}
 
-def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage):
+def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage,funding_events=None):
     one=resample(raw,'1min'); f1=enrich(one)
     frames={'1m':f1,'5m':enrich(resample(raw,'5min')),'15m':enrich(resample(raw,'15min')),'1h':enrich(resample(raw,'1h')),'4h':enrich(resample(raw,'4h')),'1d':enrich(resample(raw,'1D'))}
     # Evaluate only at closed 1m bars. Align each timeframe by its latest fully closed bar.
@@ -166,7 +222,7 @@ def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage):
                 nxt=f1.iloc[i+1]; entry=float(nxt.open)
                 m1=fs[5].iloc[-1]; m5=fs[4].iloc[-1]; m15=fs[3].iloc[-1]
                 dist=max(1.45*float(m1.atr),.50*float(m5.atr)) if hz=='Scalping' else 1.5*float(m15.atr)
-                tr=trade_sim(f1,i+1,side,entry,dist,hz,fee,slip_bps,capital,risk_pct,leverage)
+                tr=trade_sim(f1,i+1,side,entry,dist,hz,fee,slip_bps,capital,risk_pct,leverage,funding_events=funding_events)
                 if tr:
                     tr.update({'mode':mode,'symbol':symbol,'score':sc,'setup':setup}); trades.append(tr); next_free[hz]=tr['exit_time']+60000
     return trades
@@ -186,7 +242,9 @@ def main():
             raw=fetch_1m(mode,sym,a.days,a.cache_dir)
             print(f'  {len(raw):,} candles: {datetime.fromtimestamp(raw.open_time.iloc[0]/1000,timezone.utc)} to {datetime.fromtimestamp(raw.open_time.iloc[-1]/1000,timezone.utc)}')
             fee=a.spot_fee if mode=='Spot' else a.futures_fee
-            trades=run_one(mode,sym,raw,fee,a.slippage_bps+a.assumed_spread_bps/2,a.capital,a.risk_pct,a.leverage); alltr.extend(trades)
+            funding=fetch_funding_rates(sym,a.days) if mode=='Futures' else []
+            if mode=='Futures': print(f'  Historical funding events: {len(funding)}')
+            trades=run_one(mode,sym,raw,fee,a.slippage_bps+a.assumed_spread_bps/2,a.capital,a.risk_pct,a.leverage,funding_events=funding); alltr.extend(trades)
             print(f'  Trades generated: {len(trades)}')
     df=pd.DataFrame(alltr)
     if not df.empty:
@@ -198,7 +256,7 @@ def main():
         print('\nSUMMARY\n'+report.to_string(index=False))
     else:
         print('No qualifying trades were found. Review data coverage and signal thresholds.')
-    meta={'period_days':a.days,'symbols':a.symbols,'capital_per_symbol_strategy':a.capital,'risk_pct':a.risk_pct,'leverage_cap':a.leverage,'spot_fee_per_side':a.spot_fee,'futures_fee_per_side':a.futures_fee,'slippage_bps_each_side':a.slippage_bps,'assumed_spread_bps_round_trip_quote':a.assumed_spread_bps,'effective_adverse_execution_bps_each_side':a.slippage_bps+a.assumed_spread_bps/2,'historical_spread':'Not available in public OHLCV; the v4 spread gate is approximated with the configured assumed spread.','notes':['Public Binance candles only; historical bid/ask spread is unavailable.','Funding payments and liquidation mechanics are not included.','Intrabar stop is assumed to execute before target if both are touched in one 1m candle.','Independent starting capital per symbol/strategy; aggregate results are not a single shared-wallet simulation.','Strategy rules mirror v4 signal logic; next-minute open entry avoids same-candle lookahead.']}
+    meta={'period_days':a.days,'symbols':a.symbols,'capital_per_symbol_strategy':a.capital,'risk_pct':a.risk_pct,'leverage_cap':a.leverage,'spot_fee_per_side':a.spot_fee,'futures_fee_per_side':a.futures_fee,'slippage_bps_each_side':a.slippage_bps,'assumed_spread_bps_round_trip_quote':a.assumed_spread_bps,'effective_adverse_execution_bps_each_side':a.slippage_bps+a.assumed_spread_bps/2,'historical_spread':'Not available in public OHLCV; the v4 spread gate is approximated with the configured assumed spread.','notes':['Public Binance candles and public USD-M historical funding rates are used; historical bid/ask spread is unavailable.','Funding cashflows are approximated using the nearest 1m close and the position quantity before/after the first partial target; liquidation and maintenance-margin mechanics are not modeled.','Intrabar stop is assumed to execute before target if both are touched in one 1m candle.','Independent starting capital per symbol/strategy; aggregate results are not a single shared-wallet simulation.','Strategy rules mirror v4 signal logic; next-minute open entry avoids same-candle lookahead.']}
     with open(os.path.join(a.out,'assumptions.json'),'w') as f: json.dump(meta,f,indent=2)
     print(f"\nSaved outputs to {a.out}/")
 if __name__=='__main__': main()
