@@ -1116,22 +1116,41 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
             LIVE_CONTEXT[mode]["ticks"]={s:dict(ticks[s]) for s in candidates}
             LIVE_CONTEXT[mode]["books"]={s:dict(books[s]) for s in candidates}
             LIVE_CONTEXT[mode]["premiums"]={s:dict(premiums.get(s,{}) or {}) for s in candidates}
+    # A tiny, rate-limited cold-start bootstrap keeps the scanner usable
+    # without downloading candles for the entire subscribed universe. At most
+    # 8 symbols x selected timeframes are seeded; the shared weighted scheduler
+    # remains the final limiter. All other symbols wait for their WS buffers.
+    bootstrap_symbols=set(candidates[:8])
     results=[]
     def work(sym):
         if cancel_check and cancel_check(): return []
         actual_quote=next((q for q in ("USDT","USDC","USD") if sym.endswith(q)),quote)
-        # Strict WebSocket-only scoring: never cold-seed candles or fetch
-        # per-symbol open-interest REST data during a live scan. Symbols/timeframes
-        # without a sufficiently warm, fresh stream are skipped until a later scan.
+        # Bounded cold-start: seed only the eight highest-liquidity symbols,
+        # and only missing/stale selected timeframes. Never issue per-symbol OI
+        # REST requests. All requests pass through the shared weighted scheduler.
+        import candle_streams
+        if sym in bootstrap_symbols:
+            base,path=(FUT,"/fapi/v1/klines") if mode=="Futures" else (SPOT,"/api/v3/klines")
+            for tf in stream_timeframes:
+                if cancel_check and cancel_check(): return []
+                if tf not in TIMEFRAMES: continue
+                cached=candle_streams.get_rows(mode,sym,tf)
+                if cached and len(cached)>=55 and candle_streams.is_fresh(mode,sym,tf):
+                    continue
+                try:
+                    history=get_json(base+path,{"symbol":sym,"interval":tf,"limit":100},cache_ttl=21600)
+                    if history and len(history)>=55:
+                        candle_streams.seed(mode,sym,tf,history)
+                        candle_streams.mark_seeded(mode,sym,tf)
+                except BinanceRestBlocked:
+                    raise
+                except Exception:
+                    continue
         oi_change=None; oi_value=None
         with LIVE_CONTEXT_LOCK:
             if mode in LIVE_CONTEXT: LIVE_CONTEXT[mode]["oi_changes"][sym]=oi_change
         # Normal scans are WebSocket-first: symbols/timeframes without fresh subscribed candles are skipped rather than triggering per-symbol REST klines.
         rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score,oi_change,allow_rest=False)
-        for row in rows:
-            if mode=="Futures" and oi_value is not None:
-                row["open_interest"]=oi_value
-                row["open_interest_notional"]=oi_value*float(row["mark_price"] or row["price"])
         return rows
     # Bounded rolling work queue + shared throttle. Do not enqueue the entire
     # exchange universe: keep at most one small batch in memory, stop scheduling
