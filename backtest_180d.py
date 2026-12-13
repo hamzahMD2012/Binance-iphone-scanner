@@ -66,8 +66,17 @@ def fetch_1m(mode,symbol,days,cache_dir):
     # Persist only complete minute bars; next run will fetch only the new tail.
     cached.to_csv(path,index=False)
     expected=int((end-start)//60000)
-    if len(cached)<expected*0.985:
-        raise RuntimeError(f'Incomplete {mode} {symbol} history: {len(cached):,}/{expected:,} expected minutes. Cached partial data retained; do not run a partial backtest.')
+    # Refuse gaps: a percentage threshold can hide long missing intervals.
+    times=cached.open_time.astype('int64').to_numpy()
+    if len(times)!=expected or (len(times)>1 and not np.all(np.diff(times)==60000)):
+        missing=max(0,expected-len(times))
+        gaps=int(np.count_nonzero(np.diff(times)!=60000)) if len(times)>1 else 0
+        raise RuntimeError(
+            f'Incomplete/non-contiguous {mode} {symbol} history: '
+            f'{len(times):,}/{expected:,} expected minutes; '
+            f'{missing:,} missing rows, {gaps:,} internal gaps. '
+            'Cached data retained; refusing to run a partial backtest.'
+        )
     return cached
 
 
@@ -181,7 +190,7 @@ def trade_sim(bars,entry_i,side,entry,stop_dist,horizon,fee,slip_bps,capital,ris
     t2=entry+stop_dist*r2 if side=='LONG' else entry-stop_dist*r2
     # 50% at T1; remainder at T2 or stop. Use next-bar open for entry and adverse slippage.
     slip=slip_bps/10000; ent=entry*(1+slip if side=='LONG' else 1-slip)
-    half=qty*.5; rem=qty; pnl=0; exit_notional=0.0; exit_time=None; reason='TIME'; t1_time=None
+    half=qty*.5; rem=qty; pnl=0; exit_notional=0.0; exit_time=None; reason='TIME'; t1_time=None; target1_done=False
     maxbars=240 if scalp else 1440
     for j in range(entry_i,min(len(bars),entry_i+maxbars)):
         b=bars.iloc[j]; lo=float(b.low); hi=float(b.high)
@@ -193,10 +202,12 @@ def trade_sim(bars,entry_i,side,entry,stop_dist,horizon,fee,slip_bps,capital,ris
         if stop_hit:
             ex=stop*(1-slip if side=='LONG' else 1+slip)
             pnl += rem*(ex-ent); exit_notional += rem*ex; rem=0; reason='STOP'; exit_time=int(b.open_time); break
-        if rem>0 and t1_hit:
-            if t1_time is None: t1_time=int(b.open_time)
+        if rem>0 and t1_hit and not target1_done:
+            t1_time=int(b.open_time)
             ex=t1*(1-slip if side=='LONG' else 1+slip)
-            pnl += half*(ex-ent); exit_notional += half*ex; rem -= half; reason='T1'
+            close_qty=min(half,rem)
+            pnl += close_qty*(ex-ent); exit_notional += close_qty*ex; rem -= close_qty
+            target1_done=True; reason='T1'
         if rem>0 and t2_hit:
             ex=t2*(1-slip if side=='LONG' else 1+slip)
             pnl += rem*(ex-ent); exit_notional += rem*ex; rem=0; reason='T2'; exit_time=int(b.open_time); break
@@ -232,12 +243,15 @@ def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage,funding_event
     trades=[]; next_free={'Intraday':-1,'Scalping':-1}; sides=['LONG'] if mode=='Spot' else ['LONG','SHORT']
     start_i=2500
     for i in range(start_i,len(f1)-2):
+        # i is the just-completed 1m candle. Evaluate at its close boundary;
+        # higher-timeframe candles are eligible only if their close <= signal_ts.
         ts=int(f1.iloc[i].open_time)
-        ix={k:int(np.searchsorted(maps[k],ts,side='right')-1) for k in maps}
+        signal_ts=ts+60000
+        ix={k:int(np.searchsorted(maps[k],signal_ts,side='right')-1) for k in maps}
         if any(ix[k] < need for k,need in [('1d',50),('4h',50),('1h',50),('15m',30),('5m',30),('1m',30)]):continue
         fs=[frames[k].iloc[:ix[k]+1] for k in ['1d','4h','1h','15m','5m','1m']]
-        # avoid lookahead: resampled candle timestamp is its opening time, and must have closed by ts
-        if any(int(fs[n].iloc[-1].open_time)+dur>ts for n,dur in enumerate([86400000,14400000,3600000,900000,300000,60000])):continue
+        # Avoid look-ahead: each selected resampled candle must have closed by signal_ts.
+        if any(int(fs[n].iloc[-1].open_time)+dur>signal_ts for n,dur in enumerate([86400000,14400000,3600000,900000,300000,60000])):continue
         for side in sides:
             (si,setup_i,ti),(ss,setup_s,tsc)=score(side,mode,fs)
             for hz,sc,setup,trig in [('Intraday',si,setup_i,ti),('Scalping',ss,setup_s,tsc)]:
