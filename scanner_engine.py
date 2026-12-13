@@ -1117,45 +1117,13 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
             LIVE_CONTEXT[mode]["books"]={s:dict(books[s]) for s in candidates}
             LIVE_CONTEXT[mode]["premiums"]={s:dict(premiums.get(s,{}) or {}) for s in candidates}
     results=[]
-    # Open-interest history is REST-only. Restrict it to the 24 most liquid
-    # Futures candidates; the rest of the scan remains WebSocket-candle based.
-    oi_priority = set(sorted(candidates, key=lambda s: float(ticks[s].get("quoteVolume", 0) or 0), reverse=True)[:24])
     def work(sym):
         if cancel_check and cancel_check(): return []
         actual_quote=next((q for q in ("USDT","USDC","USD") if sym.endswith(q)),quote)
-        # Cold-start recovery: seed only the bounded WebSocket candle-coverage
-        # set, using the shared weighted REST controller. The circuit breaker,
-        # cache and global per-instance scheduler remain mandatory.
-        import candle_streams
-        base,path=(FUT,"/fapi/v1/klines") if mode=="Futures" else (SPOT,"/api/v3/klines")
-        for tf in stream_timeframes:
-            if cancel_check and cancel_check(): return []
-            if tf not in TIMEFRAMES: continue
-            cached=candle_streams.get_rows(mode,sym,tf)
-            if cached and len(cached)>=55 and candle_streams.is_fresh(mode,sym,tf):
-                continue
-            try:
-                history=get_json(base+path,{"symbol":sym,"interval":tf,"limit":100},cache_ttl=0)
-                if history and len(history)>=55:
-                    candle_streams.seed(mode,sym,tf,history)
-                    candle_streams.mark_seeded(mode,sym,tf)
-            except BinanceRestBlocked:
-                raise
-            except Exception:
-                # A failed timeframe remains unscored; never substitute stale data.
-                continue
+        # Strict WebSocket-only scoring: never cold-seed candles or fetch
+        # per-symbol open-interest REST data during a live scan. Symbols/timeframes
+        # without a sufficiently warm, fresh stream are skipped until a later scan.
         oi_change=None; oi_value=None
-        if mode=="Futures" and sym in oi_priority and any(k in strategies for k in ("oi_price_confirmation","oi_acceleration","oi_flush_reversal")):
-            try:
-                oi=get_json(FUT+"/fapi/v1/openInterest",{"symbol":sym},cache_ttl=60)
-                oi_value=float(oi.get("openInterest",0))
-                hist=get_json(FUT+"/futures/data/openInterestHist",{"symbol":sym,"period":"5m","limit":2},cache_ttl=120)
-                if len(hist)>=2 and float(hist[-2].get("sumOpenInterest",0))>0:
-                    oi_change=(float(hist[-1]["sumOpenInterest"])/float(hist[-2]["sumOpenInterest"])-1)*100
-            except BinanceRestBlocked:
-                raise
-            except Exception:
-                pass
         with LIVE_CONTEXT_LOCK:
             if mode in LIVE_CONTEXT: LIVE_CONTEXT[mode]["oi_changes"][sym]=oi_change
         # Normal scans are WebSocket-first: symbols/timeframes without fresh subscribed candles are skipped rather than triggering per-symbol REST klines.
