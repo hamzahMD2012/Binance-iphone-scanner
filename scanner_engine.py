@@ -1004,8 +1004,11 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
         signal_close=float(last.close)
         from pattern_detector import detect_patterns
         from smc_detector import detect_smc
-        pattern_data=detect_patterns(f)
-        smc_data=detect_smc(f) if not include_forming else {"available": False, "note": "SMC zones use completed candles only; provisional forming-candle refresh suppressed."}
+        # Pattern and SMC classifications must use completed candles only.
+        # Provisional scoring may include the active candle, but labels must not.
+        completed_f=f.iloc[:-1].reset_index(drop=True) if include_forming else f
+        pattern_data=detect_patterns(completed_f)
+        smc_data=detect_smc(completed_f) if len(completed_f)>=35 else {"available": False, "note": "At least 35 completed candles are required."}
         for side in sides:
             entry=(ask if side in ("BUY","LONG") and ask>0 else bid if side in ("SELL","SHORT") and bid>0 else signal_close)
             atr=max(float(last.atr),entry*.0005)
