@@ -253,7 +253,8 @@ def latest_closed_index(open_times, signal_time_ms, duration_ms):
 def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage,funding_events=None):
     one=resample(raw,'1min'); f1=enrich(one)
     frames={'1m':f1,'5m':enrich(resample(raw,'5min')),'15m':enrich(resample(raw,'15min')),'1h':enrich(resample(raw,'1h')),'4h':enrich(resample(raw,'4h')),'1d':enrich(resample(raw,'1D'))}
-    # Use 1m data as the execution clock, but evaluate each strategy only at its own signal-timeframe close.\n    # Intraday confirms on 5m close; scalping confirms on 1m close. Higher-timeframe context is always closed.
+    # Use 1m data as the execution clock, but evaluate each strategy only at its own signal-timeframe close.
+    # Intraday confirms on 5m close; scalping confirms on 1m close. Higher-timeframe context is always closed.
     maps={k:pd.to_datetime(v.open_time,unit='ms',utc=True).astype('int64').to_numpy()//10**6 for k,v in frames.items()}
     trades=[]; next_free={'Intraday':-1,'Scalping':-1}; sides=['LONG'] if mode=='Spot' else ['LONG','SHORT']
     start_i=2500
