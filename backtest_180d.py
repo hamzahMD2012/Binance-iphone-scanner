@@ -244,10 +244,9 @@ def is_timeframe_close(signal_time_ms, timeframe_ms):
 
 def latest_closed_index(open_times, signal_time_ms, duration_ms):
     """Index of the latest bar whose full duration has elapsed by signal_time_ms."""
-    idx=int(np.searchsorted(np.asarray(open_times,dtype=np.int64),int(signal_time_ms),side="right")-1)
-    if idx<0 or int(open_times[idx])+int(duration_ms)>int(signal_time_ms):
-        return -1
-    return idx
+    last_eligible_open=int(signal_time_ms)-int(duration_ms)
+    idx=int(np.searchsorted(np.asarray(open_times,dtype=np.int64),last_eligible_open,side="right")-1)
+    return idx if idx>=0 else -1
 
 
 def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage,funding_events=None):
