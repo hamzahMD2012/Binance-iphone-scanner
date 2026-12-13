@@ -18,7 +18,7 @@ A responsive Progressive Web App backed by FastAPI. It is designed to be opened 
 - Browser notification permission and qualified-signal notifications while the app is open.
 - Legacy cloud alert monitor is separate from the new all-market scanner and is disabled in the current full-market build to avoid scanning a fixed coin list.
 - 90/180/365-day backtest runner using the bundled historical script; results table appears after it finishes.
-- Backtest downloads and caches public 1-minute OHLCV candles. Large tests may take a long time and require persistent disk.
+- Backtesting uses a two-phase workflow: first prepare/update a local cache of public 1-minute OHLCV candles and USD-M funding history through the shared conservative REST scheduler; then run all strategy calculations offline from the prepared in-memory/local datasets, with no Binance requests during the computation phase. Reuses cached history and fetches only missing recent tail data where possible. Large tests require persistent disk to retain the cache between runs.
 
 ## Run on Windows
 1. Install Python 3.11 or newer.
@@ -47,6 +47,11 @@ The cloud monitor runs inside the web process. Use a paid/always-on instance for
 - Spot-specific selectable intraday setups: RSI reset continuation, Bollinger squeeze breakout, support/resistance rejection, volume-climax exhaustion reversal, and relative-volume trend confirmation. Bearish Spot-side signals are short-bias research alerts only; ordinary Spot cannot open short positions.
 - GPT Bullseye advanced Futures playbooks: Turtle Soup sweep/reclaim, equal-high/low sweep, CVD divergence, breaker-block and mitigation-block retest proxies, premium/discount dealing-range context, absorption/exhaustion proxy, OI acceleration, and OI flush with directional price confirmation. CVD is approximated from candle taker-buy base volume; breaker/mitigation/absorption are OHLCV heuristics, not true footprint or order-book analytics. OI strategies use public 5-minute open-interest history when selected. All scores require out-of-sample backtesting and are not win probabilities.
 - The trade calculator supports risk-based quantity sizing, entry/stop fees, estimated cash or margin, and partial exits across TP1/TP2/final exit with weighted average exit, gross/net P&L, trading fees and manually entered funding. Fee assumptions must be adjusted to the user's actual fee tier and maker/taker execution.
+
+## Backtest data-safety workflow
+- Backtest startup has two explicit log phases. Phase 1 prepares local Spot and USD-M Futures 1-minute candle datasets plus Futures funding history. Only this phase contacts public Binance endpoints, through the shared process-wide weighted scheduler and circuit breaker; it stops on 403/418/429 and never retries around a restriction.
+- Phase 2 performs strategy evaluation, trade simulation and report generation using the prepared local datasets. It makes no Binance network requests. Re-running the same period reuses cached history and normally downloads only newly available candles/funding events.
+- Cache files are stored under `data/historical_data`; attach a persistent Render disk at `/app/data` if cache retention across restarts/redeploys is required. The app permits only one scan/backtest job at a time on the instance.
 
 ## Backtest assumptions and limitations
 The bundled 180-day script remains an approximate reconstruction of the v4 intraday/scalping rules, not a full replay of every live playbook. It uses next-1-minute-open entries, partial exits, stop-first handling when stop and target are touched in the same 1-minute candle, configurable fee/slippage assumptions, and public USD-M historical funding rates for Futures. Funding cashflows are approximated using the nearest 1-minute close and estimated remaining position size after the first partial target. Public OHLCV does not provide historical bid/ask spread. Liquidation/maintenance-margin mechanics, exchange outages, and portfolio-level shared-wallet effects are not fully modeled. Do not treat results as validated profitability evidence without independent review and paper-trading validation.

@@ -13,52 +13,79 @@ SPOT='https://api.binance.com'; FUT='https://fapi.binance.com'
 COLS=['open_time','open','high','low','close','volume','close_time','quote_volume','trades','taker_buy_base','taker_buy_quote','ignore']
 
 def fetch_1m(mode,symbol,days,cache_dir):
-    os.makedirs(cache_dir,exist_ok=True); path=os.path.join(cache_dir,f'{mode}_{symbol}_{days}d_1m.csv')
-    end=int(datetime.now(timezone.utc).timestamp()*1000); start=end-days*86400000
+    """Prepare a reusable local 1m dataset. Network access is confined to this phase."""
+    os.makedirs(cache_dir,exist_ok=True)
+    path=os.path.join(cache_dir,f'{mode}_{symbol}_{days}d_1m.csv')
+    end=(int(datetime.now(timezone.utc).timestamp()*1000)//60000)*60000
+    start=end-days*86400000
+    cached=pd.DataFrame()
     if os.path.exists(path):
         try:
             cached=pd.read_csv(path)
-            if len(cached)>100 and 'open_time' in cached:
-                stamps=pd.to_numeric(cached.open_time,errors='coerce').dropna()
-                # A days-named cache can be stale after yesterday's run or incomplete
-                # after a rate-limit interruption. Reuse only if it spans this request.
-                complete=(not stamps.empty and int(stamps.min())<=start+120_000
-                          and int(stamps.max())>=end-240_000
-                          and len(stamps)>=int(days*1440*.985))
-                if complete:
-                    return cached.sort_values('open_time').drop_duplicates('open_time').reset_index(drop=True)
+            if not cached.empty and 'open_time' in cached:
+                cached['open_time']=pd.to_numeric(cached.open_time,errors='coerce')
+                cached=cached.dropna(subset=['open_time']).drop_duplicates('open_time').sort_values('open_time')
+                cached=cached[(cached.open_time>=start)&(cached.open_time<end)]
         except Exception:
-            pass
-        try: os.remove(path)
-        except OSError: pass
+            cached=pd.DataFrame()
+    # Fill only missing leading/trailing ranges; retain usable cached history.
+    ranges=[]
+    if cached.empty:
+        ranges=[(start,end)]
+    else:
+        first=int(cached.open_time.iloc[0]); last=int(cached.open_time.iloc[-1])
+        if first>start+60000: ranges.append((start,first))
+        if last<end-120000: ranges.append((last+60000,end))
     base=FUT if mode=='Futures' else SPOT
     endpoint='/fapi/v1/klines' if mode=='Futures' else '/api/v3/klines'
-    limit=1500 if mode=='Futures' else 1000; rows=[]; cursor=start
-    while cursor<end:
-        # Backtest downloads share the exact same IP-wide scheduler and
-        # circuit breaker as the live scanners. A 403/418/429 aborts immediately;
-        # never retry around a Binance restriction.
-        batch=intraday_engine.get_json(base+endpoint,
-            {'symbol':symbol,'interval':'1m','startTime':cursor,'endTime':end,'limit':limit},
-            timeout=25,cache_ttl=0)
-        if not batch: break
-        rows.extend(batch); nxt=int(batch[-1][0])+60000
-        if nxt<=cursor: break
-        cursor=nxt
-        if len(batch)<limit: break
-        time.sleep(0.08)
-    df=pd.DataFrame(rows,columns=COLS).drop_duplicates('open_time')
+    limit=1500 if mode=='Futures' else 1000
+    fetched=[]
+    for range_start,range_end in ranges:
+        cursor=range_start
+        while cursor<range_end:
+            batch=intraday_engine.get_json(base+endpoint,
+                {'symbol':symbol,'interval':'1m','startTime':cursor,'endTime':range_end-1,'limit':limit},
+                timeout=25,cache_ttl=0)
+            if not batch: break
+            fetched.extend(batch)
+            nxt=int(batch[-1][0])+60000
+            if nxt<=cursor: raise RuntimeError('Historical candle pagination did not advance; stopping safely.')
+            cursor=nxt
+            if len(batch)<limit: break
+    if fetched:
+        fresh=pd.DataFrame(fetched,columns=COLS)
+        cached=pd.concat([cached,fresh],ignore_index=True)
+    if cached.empty:
+        raise RuntimeError(f'No cached or downloaded candles for {mode} {symbol}.')
     for c in ['open','high','low','close','volume','quote_volume','taker_buy_base']:
-        df[c]=pd.to_numeric(df[c],errors='coerce')
-    df['open_time']=pd.to_numeric(df.open_time)
-    df=df.sort_values('open_time').reset_index(drop=True)
-    df.to_csv(path,index=False)
-    return df
+        cached[c]=pd.to_numeric(cached[c],errors='coerce')
+    cached['open_time']=pd.to_numeric(cached.open_time,errors='coerce')
+    cached=(cached.dropna(subset=['open_time','open','high','low','close'])
+            .drop_duplicates('open_time').sort_values('open_time'))
+    cached=cached[(cached.open_time>=start)&(cached.open_time<end)].reset_index(drop=True)
+    # Persist only complete minute bars; next run will fetch only the new tail.
+    cached.to_csv(path,index=False)
+    expected=int((end-start)//60000)
+    if len(cached)<expected*0.985:
+        raise RuntimeError(f'Incomplete {mode} {symbol} history: {len(cached):,}/{expected:,} expected minutes. Cached partial data retained; do not run a partial backtest.')
+    return cached
 
-def fetch_funding_rates(symbol,days):
-    """Fetch public USD-M funding history, paging to cover up to 365 requested days."""
+
+def fetch_funding_rates(symbol,days,cache_dir):
+    """Prepare and persist public USD-M funding history; calculations use this local cache."""
+    os.makedirs(cache_dir,exist_ok=True)
+    path=os.path.join(cache_dir,f'Futures_{symbol}_funding.csv')
     end=int(datetime.now(timezone.utc).timestamp()*1000); start=end-days*86400000
-    rows=[]; cursor=start
+    cached=[]
+    if os.path.exists(path):
+        try:
+            old=pd.read_csv(path)
+            cached=[{"fundingTime":int(r.fundingTime),"fundingRate":float(r.fundingRate)}
+                    for r in old.itertuples() if int(r.fundingTime)>=start]
+        except Exception: cached=[]
+    latest=max([x["fundingTime"] for x in cached],default=start-1)
+    cursor=max(start,latest+1)
+    rows=list(cached)
     while cursor<end:
         batch=intraday_engine.get_json(FUT+"/fapi/v1/fundingRate",
             {"symbol":symbol,"startTime":cursor,"endTime":end,"limit":1000},
@@ -66,18 +93,18 @@ def fetch_funding_rates(symbol,days):
         if not batch: break
         valid=[]
         for item in batch:
-            try:
-                valid.append({"fundingTime":int(item["fundingTime"]),"fundingRate":float(item["fundingRate"])})
-            except (KeyError,TypeError,ValueError):
-                continue
+            try: valid.append({"fundingTime":int(item["fundingTime"]),"fundingRate":float(item["fundingRate"])})
+            except (KeyError,TypeError,ValueError): continue
         if not valid: break
         rows.extend(valid)
-        next_cursor=max(x["fundingTime"] for x in valid)+1
-        if next_cursor<=cursor: break
-        cursor=next_cursor
+        nxt=max(x["fundingTime"] for x in valid)+1
+        if nxt<=cursor: raise RuntimeError('Funding-history pagination did not advance; stopping safely.')
+        cursor=nxt
         if len(batch)<1000: break
     unique={x["fundingTime"]:x for x in rows}
-    return [unique[k] for k in sorted(unique)]
+    result=[unique[k] for k in sorted(unique) if start<=k<=end]
+    pd.DataFrame(result,columns=["fundingTime","fundingRate"]).to_csv(path,index=False)
+    return result
 
 
 def resample(df,rule):
@@ -236,14 +263,22 @@ def summarize(trades, initial_capital=1000):
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument('--days',type=int,default=180); ap.add_argument('--symbols',default='BTCUSDT,ETHUSDT,SOLUSDT'); ap.add_argument('--capital',type=float,default=1000); ap.add_argument('--risk-pct',type=float,default=.5); ap.add_argument('--leverage',type=float,default=3); ap.add_argument('--spot-fee',type=float,default=.001); ap.add_argument('--futures-fee',type=float,default=.0005); ap.add_argument('--slippage-bps',type=float,default=2); ap.add_argument('--assumed-spread-bps',type=float,default=8); ap.add_argument('--cache-dir',default='historical_data'); ap.add_argument('--out',default='backtest_results'); a=ap.parse_args()
     os.makedirs(a.out,exist_ok=True); alltr=[]
+    symbols=[z.strip().upper() for z in a.symbols.split(',') if z.strip()]
+    prepared={}
+    print('PHASE 1/2 — HISTORICAL DATA PREPARATION (rate-limited public downloads; local cache reused)')
     for mode in ['Spot','Futures']:
-        for sym in [z.strip().upper() for z in a.symbols.split(',') if z.strip()]:
-            print(f'Fetching {mode} {sym} {a.days} days of 1m candles...')
+        for sym in symbols:
+            print(f'Preparing {mode} {sym} {a.days}-day 1m dataset...')
             raw=fetch_1m(mode,sym,a.days,a.cache_dir)
-            print(f'  {len(raw):,} candles: {datetime.fromtimestamp(raw.open_time.iloc[0]/1000,timezone.utc)} to {datetime.fromtimestamp(raw.open_time.iloc[-1]/1000,timezone.utc)}')
+            funding=fetch_funding_rates(sym,a.days,a.cache_dir) if mode=='Futures' else []
+            prepared[(mode,sym)]=(raw,funding)
+            print(f'  Ready: {len(raw):,} candles; {len(funding):,} funding events; saved locally.')
+    print('PHASE 2/2 — OFFLINE BACKTEST COMPUTATION (no Binance network requests)')
+    for mode in ['Spot','Futures']:
+        for sym in symbols:
+            raw,funding=prepared[(mode,sym)]
+            print(f'Computing {mode} {sym} from local files only...')
             fee=a.spot_fee if mode=='Spot' else a.futures_fee
-            funding=fetch_funding_rates(sym,a.days) if mode=='Futures' else []
-            if mode=='Futures': print(f'  Historical funding events: {len(funding)}')
             trades=run_one(mode,sym,raw,fee,a.slippage_bps+a.assumed_spread_bps/2,a.capital,a.risk_pct,a.leverage,funding_events=funding); alltr.extend(trades)
             print(f'  Trades generated: {len(trades)}')
     df=pd.DataFrame(alltr)
