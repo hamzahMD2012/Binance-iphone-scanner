@@ -55,14 +55,14 @@ def detect_smc(frame: pd.DataFrame) -> dict:
             events.append({"type": "Bearish CHoCH", "level": float(recent_low[1]), "status": "Close confirmed"})
 
     fvgs = []
-    for i in range(max(1, len(f)-65), len(f)-1):
-        if l[i+1] > h[i] + tol:
-            lo, hi, direction = float(h[i]), float(l[i+1]), "Bullish"
-        elif h[i+1] < l[i] - tol:
-            lo, hi, direction = float(h[i+1]), float(l[i]), "Bearish"
+    for i in range(max(1, len(f)-65), len(f)-2):
+        if l[i+2] > h[i] + tol:
+            lo, hi, direction = float(h[i]), float(l[i+2]), "Bullish"
+        elif h[i+2] < l[i] - tol:
+            lo, hi, direction = float(h[i+2]), float(l[i]), "Bearish"
         else:
             continue
-        later_l, later_h = l[i+2:], h[i+2:]
+        later_l, later_h = l[i+3:], h[i+3:]
         touched = bool(len(later_l) and np.any((later_l <= hi) & (later_h >= lo)))
         fully = bool(len(later_l) and (np.min(later_l) <= lo if direction == "Bullish" else np.max(later_h) >= hi))
         invalid = bool(c[-1] < lo if direction == "Bullish" else c[-1] > hi)
