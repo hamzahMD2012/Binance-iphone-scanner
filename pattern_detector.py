@@ -99,6 +99,17 @@ def detect_patterns(f: pd.DataFrame) -> dict:
                 add("Head and shoulders","Bearish","Developing","Three-peak structure; neckline break required.")
             if head<min(a,b)*(1-tol*.45) and abs(a-b)/scale<=tol*1.6:
                 add("Inverse head and shoulders","Bullish","Developing","Three-trough structure; neckline break required.")
+    # Broadening formations: swing boundaries diverge rather than converge.
+    if len(h)>=3 and len(l)>=3 and hs>0 and ls<0:
+        add("Broadening formation","Neutral","Developing","Successive highs and lows diverge; wait for a directional boundary break.")
+    # Rounded reversal bases/tops, requiring a gradual slope change across thirds.
+    if len(close)>=60:
+        z=close[-60:]; q=max(1,len(z)//3)
+        first=float(np.mean(z[:q])); middle=float(np.mean(z[q:2*q])); last=float(np.mean(z[-q:]))
+        if middle<first*.985 and middle<last*.985 and last>middle:
+            add("Rounding bottom","Bullish","Developing","Gradual rounded base; resistance breakout is the confirmation.")
+        if middle>first*1.015 and middle>last*1.015 and last<middle:
+            add("Rounding top","Bearish","Developing","Gradual rounded top; support breakdown is the confirmation.")
     # Cup and handle: broad U-shaped base followed by a shallow pullback near rim.
     if len(close)>=65:
         z=close[-65:]; left=float(np.max(z[:15])); right=float(np.max(z[-15:])); bottom=float(np.min(z[15:50]))
@@ -149,6 +160,12 @@ def detect_patterns(f: pd.DataFrame) -> dict:
         candle("Piercing line","Bullish","Closes above midpoint of prior bearish candle.")
     if bearish and close[i-1]>op[i-1] and op[i]>close[i-1] and close[i]<(op[i-1]+close[i-1])/2 and close[i]>op[i-1]:
         candle("Dark cloud cover","Bearish","Closes below midpoint of prior bullish candle.")
+    # Tweezer reversals: matching extremes within a small ATR-scaled tolerance.
+    wick_tol=max(scale*.0015, float(x.atr.iloc[-1])*.15 if "atr" in x and pd.notna(x.atr.iloc[-1]) else scale*.0015)
+    if abs(high[i]-high[i-1])<=wick_tol and trend=="Bullish" and bearish:
+        candle("Tweezer top","Bearish","Two nearby highs suggest rejection; confirmation requires a close lower.")
+    if abs(low[i]-low[i-1])<=wick_tol and trend=="Bearish" and bullish:
+        candle("Tweezer bottom","Bullish","Two nearby lows suggest rejection; confirmation requires a close higher.")
     # Three-candle formations.
     if len(x)>=3:
         b0=abs(close[i-2]-op[i-2]); b1=abs(close[i-1]-op[i-1]); b2=body
