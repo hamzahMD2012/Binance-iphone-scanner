@@ -235,6 +235,14 @@ def trade_sim(bars,entry_i,side,entry,stop_dist,horizon,fee,slip_bps,capital,ris
     pnl-=fee*(qty*ent+exit_notional)
     return {'side':side,'horizon':horizon,'entry_time':entry_time,'exit_time':exit_time,'entry':ent,'stop':stop,'target1':t1,'target2':t2,'qty':qty,'pnl':pnl,'funding_pnl':funding_pnl,'funding_events':funding_count,'reason':reason}
 
+def latest_closed_index(open_times, signal_time_ms, duration_ms):
+    """Index of the latest bar whose full duration has elapsed by signal_time_ms."""
+    idx=int(np.searchsorted(np.asarray(open_times,dtype=np.int64),int(signal_time_ms),side="right")-1)
+    if idx<0 or int(open_times[idx])+int(duration_ms)>int(signal_time_ms):
+        return -1
+    return idx
+
+
 def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage,funding_events=None):
     one=resample(raw,'1min'); f1=enrich(one)
     frames={'1m':f1,'5m':enrich(resample(raw,'5min')),'15m':enrich(resample(raw,'15min')),'1h':enrich(resample(raw,'1h')),'4h':enrich(resample(raw,'4h')),'1d':enrich(resample(raw,'1D'))}
@@ -247,11 +255,11 @@ def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage,funding_event
         # higher-timeframe candles are eligible only if their close <= signal_ts.
         ts=int(f1.iloc[i].open_time)
         signal_ts=ts+60000
-        ix={k:int(np.searchsorted(maps[k],signal_ts,side='right')-1) for k in maps}
+        durations={'1d':86400000,'4h':14400000,'1h':3600000,'15m':900000,'5m':300000,'1m':60000}
+        ix={k:latest_closed_index(maps[k],signal_ts,durations[k]) for k in maps}
         if any(ix[k] < need for k,need in [('1d',50),('4h',50),('1h',50),('15m',30),('5m',30),('1m',30)]):continue
         fs=[frames[k].iloc[:ix[k]+1] for k in ['1d','4h','1h','15m','5m','1m']]
-        # Avoid look-ahead: each selected resampled candle must have closed by signal_ts.
-        if any(int(fs[n].iloc[-1].open_time)+dur>signal_ts for n,dur in enumerate([86400000,14400000,3600000,900000,300000,60000])):continue
+        if any(ix[k]<0 for k in durations):continue
         for side in sides:
             (si,setup_i,ti),(ss,setup_s,tsc)=score(side,mode,fs)
             for hz,sc,setup,trig in [('Intraday',si,setup_i,ti),('Scalping',ss,setup_s,tsc)]:
