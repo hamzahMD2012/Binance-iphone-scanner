@@ -49,6 +49,12 @@ class FuturesFundingTests(unittest.TestCase):
         # Half exits at +10; the remaining half exits at the final +5 close.
         self.assertAlmostEqual(trade["pnl"], 7.5, places=6)
 
+    def test_strategy_signal_timeframes_use_their_own_close_boundaries(self):
+        self.assertEqual(backtest_180d.SIGNAL_TIMEFRAMES, {\"Intraday\": \"5m\", \"Scalping\": \"1m\"})
+        self.assertTrue(backtest_180d.is_timeframe_close(300_000, 300_000))
+        self.assertFalse(backtest_180d.is_timeframe_close(240_000, 300_000))
+        self.assertTrue(backtest_180d.is_timeframe_close(240_000, 60_000))
+
     def test_latest_closed_index_excludes_unclosed_higher_timeframe_bar(self):
         opens = [0, 300_000, 600_000]
         self.assertEqual(backtest_180d.latest_closed_index(opens, 299_999, 300_000), -1)
