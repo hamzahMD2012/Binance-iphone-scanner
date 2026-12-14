@@ -295,23 +295,24 @@ def main():
     ap=argparse.ArgumentParser(); ap.add_argument('--days',type=int,default=180); ap.add_argument('--symbols',default='BTCUSDT,ETHUSDT,SOLUSDT'); ap.add_argument('--capital',type=float,default=1000); ap.add_argument('--risk-pct',type=float,default=.5); ap.add_argument('--leverage',type=float,default=3); ap.add_argument('--spot-fee',type=float,default=.001); ap.add_argument('--futures-fee',type=float,default=.0005); ap.add_argument('--slippage-bps',type=float,default=2); ap.add_argument('--assumed-spread-bps',type=float,default=8); ap.add_argument('--cache-dir',default='historical_data'); ap.add_argument('--out',default='backtest_results'); a=ap.parse_args()
     os.makedirs(a.out,exist_ok=True); alltr=[]
     symbols=[z.strip().upper() for z in a.symbols.split(',') if z.strip()]
-    prepared={}
-    print('PHASE 1/2 — HISTORICAL DATA PREPARATION (rate-limited public downloads; local cache reused)')
+    # Process one market/pair at a time. Keeping all raw 1m histories in a
+    # prepared dictionary multiplies peak memory by the number of datasets and
+    # is especially unsafe for multi-year runs on small instances.
+    print('SEQUENTIAL DATA + BACKTEST (public downloads; each dataset released before the next)')
     for mode in ['Spot','Futures']:
         for sym in symbols:
             print(f'Preparing {mode} {sym} {a.days}-day 1m dataset...')
             raw=fetch_1m(mode,sym,a.days,a.cache_dir)
             funding=fetch_funding_rates(sym,a.days,a.cache_dir) if mode=='Futures' else []
-            prepared[(mode,sym)]=(raw,funding)
             print(f'  Ready: {len(raw):,} candles; {len(funding):,} funding events; saved locally.')
-    print('PHASE 2/2 — OFFLINE BACKTEST COMPUTATION (no Binance network requests)')
-    for mode in ['Spot','Futures']:
-        for sym in symbols:
-            raw,funding=prepared[(mode,sym)]
-            print(f'Computing {mode} {sym} from local files only...')
+            print(f'Computing {mode} {sym} from local data...')
             fee=a.spot_fee if mode=='Spot' else a.futures_fee
-            trades=run_one(mode,sym,raw,fee,a.slippage_bps+a.assumed_spread_bps/2,a.capital,a.risk_pct,a.leverage,funding_events=funding); alltr.extend(trades)
+            trades=run_one(mode,sym,raw,fee,a.slippage_bps+a.assumed_spread_bps/2,a.capital,a.risk_pct,a.leverage,funding_events=funding)
+            alltr.extend(trades)
             print(f'  Trades generated: {len(trades)}')
+            del raw, funding, trades
+            import gc
+            gc.collect()
     df=pd.DataFrame(alltr)
     if not df.empty:
         df.to_csv(os.path.join(a.out,'trades.csv'),index=False)
