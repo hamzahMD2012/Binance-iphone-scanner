@@ -255,7 +255,7 @@ def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage,funding_event
     rules={'1m':'1min','5m':'5min','15m':'15min','30m':'30min','1h':'1h','4h':'4h','1d':'1D'}
     frames={k:enrich(resample(raw,v)) for k,v in rules.items()}
     maps={k:pd.to_datetime(v.open_time,unit='ms',utc=True).astype('int64').to_numpy()//10**6 for k,v in frames.items()}
-    selected=selected_timeframes or ['5m','15m','30m','1h','4h','1d']
+    selected=selected_timeframes or ['1m','5m','15m','30m','1h','4h','1d']
     selected=[x for x in selected if x in rules]
     if not selected: raise ValueError('Select at least one supported backtest timeframe.')
     sides=['LONG'] if mode=='Spot' else ['LONG','SHORT']
@@ -263,7 +263,7 @@ def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage,funding_event
     # after a selected timeframe candle has fully closed; entries use next 1m open.
     next_free={(tf,side):-1 for tf in selected for side in sides}
     trades=[]; start_i=2500
-    higher={'5m':'15m','15m':'1h','30m':'1h','1h':'4h','4h':'1d','1d':None}
+    higher={'1m':'5m','5m':'15m','15m':'1h','30m':'1h','1h':'4h','4h':'1d','1d':None}
     for i in range(start_i,len(f1)-2):
         signal_ts=int(f1.iloc[i].open_time)+60000
         for tf in selected:
@@ -277,7 +277,7 @@ def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage,funding_event
                 key=(tf,side)
                 if signal_ts<next_free[key]: continue
                 setup,setup_ok=detect(hist,side)
-                trig=trigger(hist,side,False)
+                trig=trigger(hist,side,tf=='1m')
                 if not setup_ok or not trig: continue
                 cur=hist.iloc[-1]
                 # Add one higher-timeframe trend check where a higher timeframe exists.
@@ -288,7 +288,7 @@ def run_one(mode,symbol,raw,fee,slip_bps,capital,risk_pct,leverage,funding_event
                 score_value=35+35+15*int(aligned)+10*int(pd.notna(cur.vol_x) and cur.vol_x>=1.25)+5*int((cur.buy_ratio>=.53) if side=='LONG' else (cur.buy_ratio<=.47))
                 if score_value<65: continue
                 nxt=f1.iloc[i+1]; entry=float(nxt.open)
-                dist=max(1.5*float(cur.atr),entry*.0015)
+                dist=max((1.45 if tf=='1m' else 1.5)*float(cur.atr),entry*(.0008 if tf=='1m' else .0015))
                 tr=trade_sim(f1,i+1,side,entry,dist,tf,fee,slip_bps,capital,risk_pct,leverage,funding_events=funding_events)
                 if tr:
                     tr.update({'mode':mode,'symbol':symbol,'score':int(score_value),'setup':setup,'signal_timeframe':tf,'signal_time':signal_ts,'horizon':tf})
@@ -302,7 +302,7 @@ def summarize(trades, initial_capital=1000):
     return {'trades':int(len(x)),'win_rate_pct':round(float((p>0).mean()*100),2),'net_pnl_usdt':round(float(p.sum()),2),'profit_factor':round(float(wins/losses),3) if losses else None,'expectancy_usdt':round(float(p.mean()),3),'max_drawdown_pct':round(float(dd.min()),2)}
 
 def main():
-    ap=argparse.ArgumentParser(); ap.add_argument('--days',type=int,default=180); ap.add_argument('--timeframes',default='5m,15m,30m,1h,4h,1d'); ap.add_argument('--symbols',default='BTCUSDT,ETHUSDT,SOLUSDT'); ap.add_argument('--capital',type=float,default=1000); ap.add_argument('--risk-pct',type=float,default=.5); ap.add_argument('--leverage',type=float,default=3); ap.add_argument('--spot-fee',type=float,default=.001); ap.add_argument('--futures-fee',type=float,default=.0005); ap.add_argument('--slippage-bps',type=float,default=2); ap.add_argument('--assumed-spread-bps',type=float,default=8); ap.add_argument('--cache-dir',default='historical_data'); ap.add_argument('--out',default='backtest_results'); a=ap.parse_args()
+    ap=argparse.ArgumentParser(); ap.add_argument('--days',type=int,default=180); ap.add_argument('--timeframes',default='1m,5m,15m,30m,1h,4h,1d'); ap.add_argument('--symbols',default='BTCUSDT,ETHUSDT,SOLUSDT'); ap.add_argument('--capital',type=float,default=1000); ap.add_argument('--risk-pct',type=float,default=.5); ap.add_argument('--leverage',type=float,default=3); ap.add_argument('--spot-fee',type=float,default=.001); ap.add_argument('--futures-fee',type=float,default=.0005); ap.add_argument('--slippage-bps',type=float,default=2); ap.add_argument('--assumed-spread-bps',type=float,default=8); ap.add_argument('--cache-dir',default='historical_data'); ap.add_argument('--out',default='backtest_results'); a=ap.parse_args()
     os.makedirs(a.out,exist_ok=True); alltr=[]
     symbols=[z.strip().upper() for z in a.symbols.split(',') if z.strip()]
     # Process one market/pair at a time. Keeping all raw 1m histories in a
