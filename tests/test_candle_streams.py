@@ -48,6 +48,20 @@ class CandleStreamSafetyTests(unittest.TestCase):
         self.assertEqual(symbols,["HIGHUSDT","LOWUSDT"])
         self.assertEqual(priorities["HIGHUSDT"],900)
 
+    def test_live_feed_ranking_excludes_unsupported_quote_assets_and_leveraged_tokens(self):
+        now=int(time.time()*1000)
+        feed={"prices":[
+            {"symbol":"BTCUSDT","quote_volume_24h":"100","received_at":now},
+            {"symbol":"BTCTRY","quote_volume_24h":"9000","received_at":now},
+            {"symbol":"BTCFDUSD","quote_volume_24h":"8000","received_at":now},
+            {"symbol":"BTCUPUSDT","quote_volume_24h":"7000","received_at":now},
+            {"symbol":"BTCUSDC","quote_volume_24h":"200","received_at":now},
+        ]}
+        spot, _=candle_streams.symbols_from_live_feed(feed, mode="Spot")
+        futures, _=candle_streams.symbols_from_live_feed(feed, mode="Futures")
+        self.assertEqual(spot,["BTCUSDC","BTCUSDT"])
+        self.assertEqual(futures,["BTCUSDC","BTCUSDT"])
+
     def test_unrecognized_interval_is_ignored(self):
         payload = {"s":"BTCUSDT","k":{"i":"1s","t":1700000000000}}
         candle_streams._update("Spot", payload)
