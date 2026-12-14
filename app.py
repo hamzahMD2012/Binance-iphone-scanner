@@ -628,7 +628,7 @@ def _start_backtest_reserved(payload:dict, job_token: str):
     if V2_ACTIVE_SESSION is not None or SCAN_ALL.get("running"):
         raise HTTPException(409,"A live scanner is active. Stop or finish it before starting a REST-intensive backtest.")
     days=int(payload.get('days',180)); symbols=','.join(payload.get('symbols',['BTCUSDT','ETHUSDT','SOLUSDT'])); allowed={'1m','5m','15m','30m','1h','4h','1d'}; timeframes=payload.get('timeframes',['1m','5m','15m','30m','1h','4h','1d']); timeframes=[str(x).lower() for x in timeframes if str(x).lower() in allowed]; timeframes=list(dict.fromkeys(timeframes))
-    if days<30 or days>365: raise HTTPException(400,'days must be between 30 and 365')
+    if days<30 or days>1095: raise HTTPException(400,'days must be between 30 and 1095 (3 years)')
     if not timeframes: raise HTTPException(400,'Select at least one backtest timeframe')
     BACKTEST.update(running=True,done=False,error=None,log='',started=int(time.time()))
     def worker():
