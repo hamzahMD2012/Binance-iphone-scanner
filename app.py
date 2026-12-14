@@ -627,12 +627,13 @@ def _start_backtest_reserved(payload:dict, job_token: str):
     if BACKTEST['running']: raise HTTPException(409,'A backtest is already running')
     if V2_ACTIVE_SESSION is not None or SCAN_ALL.get("running"):
         raise HTTPException(409,"A live scanner is active. Stop or finish it before starting a REST-intensive backtest.")
-    days=int(payload.get('days',180)); symbols=','.join(payload.get('symbols',['BTCUSDT','ETHUSDT','SOLUSDT']))
+    days=int(payload.get('days',180)); symbols=','.join(payload.get('symbols',['BTCUSDT','ETHUSDT','SOLUSDT'])); allowed={'5m','15m','30m','1h','4h','1d'}; timeframes=payload.get('timeframes',['5m','15m','30m','1h','4h','1d']); timeframes=[str(x).lower() for x in timeframes if str(x).lower() in allowed]; timeframes=list(dict.fromkeys(timeframes))
     if days<30 or days>365: raise HTTPException(400,'days must be between 30 and 365')
+    if not timeframes: raise HTTPException(400,'Select at least one backtest timeframe')
     BACKTEST.update(running=True,done=False,error=None,log='',started=int(time.time()))
     def worker():
         try:
-            cmd=[sys.executable,str(ROOT/'backtest_180d.py'),'--days',str(days),'--symbols',symbols,'--out',str(DATA/'backtest_results'),'--cache-dir',str(DATA/'historical_data')]
+            cmd=[sys.executable,str(ROOT/'backtest_180d.py'),'--days',str(days),'--symbols',symbols,'--timeframes',','.join(timeframes),'--out',str(DATA/'backtest_results'),'--cache-dir',str(DATA/'historical_data')]
             p=subprocess.Popen(cmd,cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
             lines=[]
             for line in p.stdout:
@@ -648,7 +649,7 @@ def _start_backtest_reserved(payload:dict, job_token: str):
     except Exception:
         BACKTEST['running']=False; BACKTEST['done']=True
         raise
-    return {'started':True,'days':days,'symbols':symbols.split(',')}
+    return {'started':True,'days':days,'symbols':symbols.split(','),'timeframes':timeframes}
 @app.get('/api/backtest/status')
 def backtest_status(): return BACKTEST
 @app.get('/api/backtest/summary')
