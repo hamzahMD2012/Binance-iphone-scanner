@@ -146,14 +146,17 @@ def subscribe_universe(mode: str,symbols: list[str],timeframes: list[str],priori
  return list(selected)
 
 
-def symbols_from_live_feed(feed: dict, max_age_ms: int = 60_000):
+def symbols_from_live_feed(feed: dict, max_age_ms: int = 60_000, mode: str = "Spot"):
  """Rank recently updated symbols from the public ticker WS cache; no REST calls."""
  now=int(time.time()*1000)
  priorities={}
+ allowed_quotes=("USDT","USDC","USD") if mode=="Spot" else ("USDT","USDC")
  for item in feed.get("prices",[]):
   symbol=str(item.get("symbol") or "").upper()
   received=int(item.get("received_at") or 0)
-  if not symbol or now-received>max_age_ms:
+  quote=next((q for q in allowed_quotes if symbol.endswith(q)),None)
+  base=symbol[:-len(quote)] if quote else ""
+  if not symbol or not quote or not base or any(base.endswith(x) for x in ("UP","DOWN","BULL","BEAR")) or now-received>max_age_ms:
    continue
   try: volume=float(item.get("quote_volume_24h") or 0)
   except (TypeError,ValueError): volume=0.0
@@ -166,7 +169,7 @@ def subscribe_from_live_feed(mode: str, feed: dict, timeframes: list[str]):
   return {"started":False,"reason":"ticker_feed_not_connected"}
  if int(time.time()*1000)-int(feed["updated_at"])>15_000:
   return {"started":False,"reason":"ticker_feed_stale"}
- symbols,priorities=symbols_from_live_feed(feed)
+ symbols,priorities=symbols_from_live_feed(feed, mode=mode)
  if not symbols:
   return {"started":False,"reason":"no_recent_ticker_symbols"}
  selected=subscribe_universe(mode,symbols,timeframes,priorities)
