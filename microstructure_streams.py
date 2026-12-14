@@ -10,6 +10,7 @@ except Exception:
     websocket = None
 
 MAX_SYMBOLS = 24
+UNSUPPORTED_QUOTE_SUFFIXES = ("FDUSD", "BUSD", "TUSD", "USDP", "EUR", "TRY", "BRL", "AUD", "GBP", "BIDR", "UAH", "RUB", "ZAR", "PLN", "NGN", "IDRT", "DAI", "USTC", "USDS", "AEUR", "JPY", "MXN", "ARS", "COP", "RON", "VAI")
 TRADE_RETENTION_MS = 60 * 60 * 1000
 LOCK = threading.RLock()
 STATE = {
@@ -163,7 +164,7 @@ def subscribe_from_feed(mode: str, feed: dict, max_symbols: int = MAX_SYMBOLS):
         quote = next((q for q in allowed_quotes if symbol.endswith(q)), None)
         base_asset = symbol[:-len(quote)] if quote else ""
         leveraged_token = any(base_asset.endswith(x) for x in ("UP", "DOWN", "BULL", "BEAR"))
-        if symbol and quote and base_asset and not leveraged_token and volume > 0:
+        if symbol and quote and base_asset and not symbol.endswith(UNSUPPORTED_QUOTE_SUFFIXES) and not leveraged_token and volume > 0:
             ranked.append((volume, symbol))
     symbols = [s for _, s in sorted(ranked, reverse=True)[:max(1, min(int(max_symbols), MAX_SYMBOLS))]]
     if not symbols:
