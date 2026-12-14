@@ -14,6 +14,24 @@ SIGNAL_TIMEFRAMES={'Intraday':'5m','Scalping':'1m'}
 TIMEFRAME_MS={'1m':60000,'5m':300000,'15m':900000,'30m':1800000,'1h':3600000,'4h':14400000,'1d':86400000}
 COLS=['open_time','open','high','low','close','volume','close_time','quote_volume','trades','taker_buy_base','taker_buy_quote','ignore']
 
+def missing_candle_ranges(times, start, end):
+    """Return every missing [start_ms, end_ms) 1m interval in a sorted cache."""
+    values=np.asarray(times,dtype=np.int64)
+    if values.size == 0:
+        return [(int(start),int(end))]
+    values=np.unique(values)
+    ranges=[]
+    first=int(values[0]); last=int(values[-1])
+    if first>start:
+        ranges.append((int(start),first))
+    if values.size>1:
+        for idx in np.flatnonzero(np.diff(values)>60000):
+            ranges.append((int(values[idx])+60000,int(values[idx+1])))
+    if last<end-60000:
+        ranges.append((last+60000,int(end)))
+    return [(a,b) for a,b in ranges if b>a]
+
+
 def fetch_1m(mode,symbol,days,cache_dir):
     """Prepare a reusable local 1m dataset. Network access is confined to this phase."""
     os.makedirs(cache_dir,exist_ok=True)
@@ -32,18 +50,8 @@ def fetch_1m(mode,symbol,days,cache_dir):
             cached=pd.DataFrame()
     # Repair every missing contiguous range, including internal gaps left by
     # interrupted downloads. A cache is never treated as complete by its edges alone.
-    ranges=[]
-    if cached.empty:
-        ranges=[(start,end)]
-    else:
-        times=cached.open_time.astype('int64').to_numpy()
-        first=int(times[0]); last=int(times[-1])
-        if first>start: ranges.append((start,first))
-        if len(times)>1:
-            gaps=np.flatnonzero(np.diff(times)>60000)
-            for gap_idx in gaps:
-                ranges.append((int(times[gap_idx])+60000,int(times[gap_idx+1])))
-        if last<end-60000: ranges.append((last+60000,end))
+    times=cached.open_time.astype('int64').to_numpy() if not cached.empty else np.asarray([],dtype=np.int64)
+    ranges=missing_candle_ranges(times,start,end)
     base=FUT if mode=='Futures' else SPOT
     endpoint='/fapi/v1/klines' if mode=='Futures' else '/api/v3/klines'
     limit=1500 if mode=='Futures' else 1000
