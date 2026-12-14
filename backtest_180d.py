@@ -30,14 +30,20 @@ def fetch_1m(mode,symbol,days,cache_dir):
                 cached=cached[(cached.open_time>=start)&(cached.open_time<end)]
         except Exception:
             cached=pd.DataFrame()
-    # Fill only missing leading/trailing ranges; retain usable cached history.
+    # Repair every missing contiguous range, including internal gaps left by
+    # interrupted downloads. A cache is never treated as complete by its edges alone.
     ranges=[]
     if cached.empty:
         ranges=[(start,end)]
     else:
-        first=int(cached.open_time.iloc[0]); last=int(cached.open_time.iloc[-1])
-        if first>start+60000: ranges.append((start,first))
-        if last<end-120000: ranges.append((last+60000,end))
+        times=cached.open_time.astype('int64').to_numpy()
+        first=int(times[0]); last=int(times[-1])
+        if first>start: ranges.append((start,first))
+        if len(times)>1:
+            gaps=np.flatnonzero(np.diff(times)>60000)
+            for gap_idx in gaps:
+                ranges.append((int(times[gap_idx])+60000,int(times[gap_idx+1])))
+        if last<end-60000: ranges.append((last+60000,end))
     base=FUT if mode=='Futures' else SPOT
     endpoint='/fapi/v1/klines' if mode=='Futures' else '/api/v3/klines'
     limit=1500 if mode=='Futures' else 1000
@@ -183,7 +189,10 @@ def score(side,mode,frames):
     return (min(100,int(si)),setup_i,trig_i),(min(100,int(ss)),setup_s,trig_s)
 
 def trade_sim(bars,entry_i,side,entry,stop_dist,horizon,fee,slip_bps,capital,risk_pct,leverage,funding_events=None):
-    tf_minutes=TIMEFRAME_MS.get(horizon,300000)//60000; stop_dist=max(stop_dist,entry*.0015); r2=2.0
+    tf_minutes=TIMEFRAME_MS.get(horizon,300000)//60000
+    # Match the live engine's distinct scalping vs intraday minimum stop floors.
+    min_stop_pct=.0008 if horizon=='1m' else .0015
+    stop_dist=max(stop_dist,entry*min_stop_pct); r2=2.0
     risk=capital*risk_pct/100; qty=risk/stop_dist
     qty=min(qty,capital/entry) if leverage==1 else min(qty,capital*leverage/entry)
     if qty<=0:return None
@@ -317,7 +326,9 @@ def main():
             print(f'  Ready: {len(raw):,} candles; {len(funding):,} funding events; saved locally.')
             print(f'Computing {mode} {sym} from local data...')
             fee=a.spot_fee if mode=='Spot' else a.futures_fee
-            trades=run_one(mode,sym,raw,fee,a.slippage_bps+a.assumed_spread_bps/2,a.capital,a.risk_pct,a.leverage,funding_events=funding,selected_timeframes=[x.strip() for x in a.timeframes.split(',') if x.strip()])
+            # Spot is cash-only in this simulator; leverage applies only to USD-M Futures.
+            effective_leverage=a.leverage if mode=='Futures' else 1
+            trades=run_one(mode,sym,raw,fee,a.slippage_bps+a.assumed_spread_bps/2,a.capital,a.risk_pct,effective_leverage,funding_events=funding,selected_timeframes=[x.strip() for x in a.timeframes.split(',') if x.strip()])
             alltr.extend(trades)
             print(f'  Trades generated: {len(trades)}')
             del raw, funding, trades
