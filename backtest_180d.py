@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""180-day Binance spot/USDT-M futures backtest for the v4 intraday/scalping rules.
+"""Up-to-three-year Binance spot/USDT-M futures backtest for v4 intraday/scalping rules.
 Downloads public 1m klines, resamples higher timeframes, uses next-bar entries,
 conservative stop-first intrabar handling, partial exits, fees and slippage.
 """
