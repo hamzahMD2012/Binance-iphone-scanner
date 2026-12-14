@@ -495,25 +495,30 @@ def v2_binance_connectivity():
                         ("futures", FUT + "/fapi/v1/time")):
         started = time.monotonic()
         try:
-            response = intraday_engine.SESSION.get(url, timeout=8)
+            # Diagnostics must obey the exact same shared weighted scheduler,
+            # circuit breaker, audit trail and Retry-After handling as scans.
+            payload = intraday_engine.get_json(url, timeout=8, cache_ttl=0)
             checks[market] = {
-                "http_status": response.status_code,
+                "server_time": payload.get("serverTime") if isinstance(payload, dict) else None,
                 "latency_ms": round((time.monotonic() - started) * 1000, 1),
-                "body": response.text[:300],
-                "binance_weight_headers": {
-                    k: v for k, v in response.headers.items()
-                    if k.lower().startswith("x-mbx-used-weight")
-                },
+                "status": "ok",
+            }
+        except intraday_engine.BinanceRestBlocked as exc:
+            checks[market] = {
+                "status": "paused_by_rest_guard",
+                "error": str(exc)[:300],
+                "latency_ms": round((time.monotonic() - started) * 1000, 1),
             }
         except Exception as exc:
             checks[market] = {
+                "status": "error",
                 "error": str(exc)[:300],
                 "latency_ms": round((time.monotonic() - started) * 1000, 1),
             }
     return {"diagnostic": "read_only_public_time_endpoints",
             "origin": "this_render_instance",
             "checks": checks,
-            "note": "Two low-weight GET requests only; no scanner, account, or trading endpoints."}
+            "note": "Two low-weight public GET requests through the shared REST scheduler and circuit breaker; no account or trading endpoints."}
 
 @app.get("/api/v2/rest-health")
 def v2_rest_health():
@@ -627,9 +632,28 @@ def _start_backtest_reserved(payload:dict, job_token: str):
     if BACKTEST['running']: raise HTTPException(409,'A backtest is already running')
     if V2_ACTIVE_SESSION is not None or SCAN_ALL.get("running"):
         raise HTTPException(409,"A live scanner is active. Stop or finish it before starting a REST-intensive backtest.")
-    days=int(payload.get('days',180)); symbols=','.join(payload.get('symbols',['BTCUSDT','ETHUSDT','SOLUSDT'])); allowed={'1m','5m','15m','30m','1h','4h','1d'}; timeframes=payload.get('timeframes',['1m','5m','15m','30m','1h','4h','1d']); timeframes=[str(x).lower() for x in timeframes if str(x).lower() in allowed]; timeframes=list(dict.fromkeys(timeframes))
+    days=int(payload.get('days',180))
+    raw_symbols=payload.get('symbols',['BTCUSDT','ETHUSDT','SOLUSDT'])
+    if not isinstance(raw_symbols,list) or not raw_symbols or len(raw_symbols)>10:
+        raise HTTPException(400,'Choose between 1 and 10 symbols for a backtest.')
+    cleaned=list(dict.fromkeys(str(x).strip().upper() for x in raw_symbols if str(x).strip()))
+    if not cleaned or any(not __import__('re').fullmatch(r'[A-Z0-9]{5,20}',x) for x in cleaned):
+        raise HTTPException(400,'Backtest symbols must be valid uppercase Binance symbol identifiers.')
+    symbols=','.join(cleaned)
+    allowed={'1m','5m','15m','30m','1h','4h','1d'}
+    raw_timeframes=payload.get('timeframes',['1m','5m','15m','30m','1h','4h','1d'])
+    if not isinstance(raw_timeframes,list):
+        raise HTTPException(400,'timeframes must be a list.')
+    timeframes=[str(x).lower() for x in raw_timeframes if str(x).lower() in allowed]
+    timeframes=list(dict.fromkeys(timeframes))
     if days<30 or days>1095: raise HTTPException(400,'days must be between 30 and 1095 (3 years)')
     if not timeframes: raise HTTPException(400,'Select at least one backtest timeframe')
+    # Never leave a previous run's CSVs visible as if they belonged to this run.
+    results_dir=DATA/'backtest_results'
+    results_dir.mkdir(parents=True,exist_ok=True)
+    for filename in ('summary.csv','trades.csv','assumptions.json'):
+        try: (results_dir/filename).unlink()
+        except FileNotFoundError: pass
     BACKTEST.update(running=True,done=False,error=None,log='',started=int(time.time()))
     def worker():
         try:
