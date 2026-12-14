@@ -261,7 +261,10 @@ def is_timeframe_close(signal_time_ms, timeframe_ms):
 
 def latest_closed_index(open_times, signal_time_ms, duration_ms):
     """Index of the latest bar whose full duration has elapsed by signal_time_ms."""
-    idx=int(np.searchsorted(np.asarray(open_times,dtype=np.int64),int(signal_time_ms),side="right")-1)
+    # Select the last candle that opened strictly before the signal timestamp.
+    # side="right" incorrectly selects the newly opening (still-forming) bar
+    # when signal_time_ms is exactly on a timeframe boundary.
+    idx=int(np.searchsorted(np.asarray(open_times,dtype=np.int64),int(signal_time_ms),side="left")-1)
     if idx<0 or int(open_times[idx])+int(duration_ms)>int(signal_time_ms):
         return -1
     return idx
