@@ -21,6 +21,7 @@ CORE_LIQUID_SYMBOLS = (
  "UNIUSDT","AAVEUSDT","ETCUSDT","FILUSDT","ATOMUSDT","ICPUSDT",
 )
 FRESH_MS=30_000
+UNSUPPORTED_QUOTE_SUFFIXES=("FDUSD","BUSD","TUSD","USDP","EUR","TRY","BRL","AUD","GBP","BIDR","UAH","RUB","ZAR","PLN","NGN","IDRT","DAI","USTC","USDS","AEUR","JPY","MXN","ARS","COP","RON","VAI")
 ROTATE_SECONDS=23*60*60
 ALLOWED_TFS={"1m","3m","5m","15m","30m","1h","2h","4h","1d","1w"}
 LOCK=threading.RLock()
@@ -156,7 +157,7 @@ def symbols_from_live_feed(feed: dict, max_age_ms: int = 60_000, mode: str = "Sp
   received=int(item.get("received_at") or 0)
   quote=next((q for q in allowed_quotes if symbol.endswith(q)),None)
   base=symbol[:-len(quote)] if quote else ""
-  if not symbol or not quote or not base or any(base.endswith(x) for x in ("UP","DOWN","BULL","BEAR")) or now-received>max_age_ms:
+  if not symbol or not quote or not base or symbol.endswith(UNSUPPORTED_QUOTE_SUFFIXES) or any(base.endswith(x) for x in ("UP","DOWN","BULL","BEAR")) or now-received>max_age_ms:
    continue
   try: volume=float(item.get("quote_volume_24h") or 0)
   except (TypeError,ValueError): volume=0.0
