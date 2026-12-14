@@ -159,8 +159,11 @@ def subscribe_from_feed(mode: str, feed: dict, max_symbols: int = MAX_SYMBOLS):
             volume = float(item.get("quote_volume_24h") or 0)
         except (TypeError, ValueError):
             volume = 0
-        supported_quote = symbol.endswith(("USDT", "USDC", "USD")) and not symbol.endswith("BUSD")
-        if symbol and supported_quote and volume > 0:
+        allowed_quotes = ("USDT", "USDC", "USD") if mode == "Spot" else ("USDT", "USDC")
+        quote = next((q for q in allowed_quotes if symbol.endswith(q)), None)
+        base_asset = symbol[:-len(quote)] if quote else ""
+        leveraged_token = any(base_asset.endswith(x) for x in ("UP", "DOWN", "BULL", "BEAR"))
+        if symbol and quote and base_asset and not leveraged_token and volume > 0:
             ranked.append((volume, symbol))
     symbols = [s for _, s in sorted(ranked, reverse=True)[:max(1, min(int(max_symbols), MAX_SYMBOLS))]]
     if not symbols:
