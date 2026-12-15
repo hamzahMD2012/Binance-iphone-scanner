@@ -1188,10 +1188,21 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             elif spread>15: liquidity_penalty+=7
             score=max(0,min(100,score-liquidity_penalty))
             trigger_options=[]
+            strategy_evidence=[]
             for strategy in selected:
                 is_triggered,reason=entry_trigger(f,side,strategy)
-                if is_triggered and float(parts.get(strategy,0))>0:
-                    trigger_options.append((float(parts.get(strategy,0)),strategy,reason))
+                strategy_score=float(parts.get(strategy,0))
+                score_contributed=strategy_score>0
+                if is_triggered and score_contributed:
+                    trigger_options.append((strategy_score,strategy,reason))
+                strategy_evidence.append({
+                    "strategy":strategy,
+                    "score":round(strategy_score,1),
+                    "score_contributed":score_contributed,
+                    "triggered":bool(is_triggered and score_contributed),
+                    "trigger_reason":reason if is_triggered and score_contributed else None,
+                    "classification":"TRIGGERED" if is_triggered and score_contributed else "SCORING EVIDENCE" if score_contributed else "NO CURRENT EVIDENCE",
+                })
             if trigger_options:
                 _,best_strategy,trigger_reason=max(trigger_options,key=lambda x:(x[0],x[1]))
                 triggered=True
@@ -1232,8 +1243,20 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 "score":score,"components":components,"qualified":qualified,
                 "status":"BUY" if mode=="Spot" and side=="BUY" and qualified else "SELL" if mode=="Spot" and side=="SELL" and qualified else "LONG" if mode=="Futures" and side=="LONG" and qualified else "SHORT" if mode=="Futures" and side=="SHORT" and qualified else "WATCH",
                 "setup_state":setup_state,"setup_triggered":triggered,"trigger_reason":trigger_reason,
-                "best_strategy":best_strategy,"triggered_strategies":[k for k in selected if k==best_strategy or (k in components and components[k]>0)],
+                "best_strategy":best_strategy,
+                "triggered_strategies":[x["strategy"] for x in strategy_evidence if x["triggered"]],
+                "strategy_evidence":strategy_evidence,
+                "strategy_score_contributors":[x["strategy"] for x in strategy_evidence if x["score_contributed"]],
                 "selected_strategies":list(strategies),"strategy_availability":availability,
+                "technical_confirmations":{
+                    "ema_alignment":bool(last.close>last.ema9>last.ema20>last.ema50) if side in ("BUY","LONG") else bool(last.close<last.ema9<last.ema20<last.ema50),
+                    "vwap_directional":bool(last.close>last.vwap) if side in ("BUY","LONG") else bool(last.close<last.vwap),
+                    "rsi_directional":bool(50<=last.rsi<=70) if side in ("BUY","LONG") else bool(30<=last.rsi<=50),
+                    "adx_trending":bool(pd.notna(last.adx) and last.adx>=20),
+                    "relative_volume_elevated":bool(pd.notna(last.volx) and last.volx>=1.25),
+                    "macd_directional":bool(last.macd_hist>0) if side in ("BUY","LONG") else bool(last.macd_hist<0),
+                    "taker_flow_directional":bool(last.buyratio>=0.5) if side in ("BUY","LONG") else bool(last.buyratio<=0.5),
+                },
                 "indicator_snapshot":{"ema9":float(last.ema9) if pd.notna(last.ema9) else None,"ema20":float(last.ema20) if pd.notna(last.ema20) else None,"ema50":float(last.ema50) if pd.notna(last.ema50) else None,"rsi14":float(last.rsi) if pd.notna(last.rsi) else None,"adx14":float(last.adx) if pd.notna(last.adx) else None,"vwap":float(last.vwap) if pd.notna(last.vwap) else None,"relative_volume":float(last.volx) if pd.notna(last.volx) else None,"macd_hist":float(last.macd_hist) if pd.notna(last.get("macd_hist",np.nan)) else None,"atr_pct":float(last.atr/last.close*100) if last.close else None},
                 "microstructure_adjustment":micro_adjustment,
                 "microstructure":micro if micro.get("status")=="ok" else None,
