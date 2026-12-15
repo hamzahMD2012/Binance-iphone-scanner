@@ -231,7 +231,7 @@ def _assert_rest_available():
 def verify_rest_recovery():
     """One explicit low-weight Spot server-time probe; never called automatically."""
     global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON
-    global REST_BLOCKED_AT, REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
+    global REST_BLOCKED_AT, REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT, REST_RECOVERY_VERIFIED
     health = rest_health()
     if health["blocked"]:
         raise BinanceRestBlocked(
