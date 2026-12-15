@@ -1130,117 +1130,114 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
 def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str], capital: float,
              risk_pct: float, leverage: int, min_score: int, progress=None, cancel_check=None,
              selected_symbols: list[str] | None = None):
-    # All scan inputs are public WebSocket caches; REST ban state does not gate this path.
-    pairs=universe(mode,quote)
-    universe_count=len(pairs)
+    """Run a read-only scan using only fresh public WebSocket caches."""
+    pairs = universe(mode, quote)
+    universe_count = len(pairs)
     if selected_symbols is not None:
-        requested=list(dict.fromkeys(str(s).strip().upper() for s in selected_symbols if str(s).strip()))
-        invalid=sorted(set(requested).difference(pairs))
+        requested = list(dict.fromkeys(str(x).strip().upper() for x in selected_symbols if str(x).strip()))
+        invalid = sorted(set(requested).difference(pairs))
         if invalid:
-            raise ValueError("Selected symbols are not active in the requested Binance market: "+", ".join(invalid[:10]))
+            raise ValueError("Selected symbols are not active in the live Binance WebSocket universe: " + ", ".join(invalid[:10]))
         if not requested:
-            raise ValueError("Select at least one active Binance pair, or choose all pairs.")
-        selected=set(requested)
-        pairs=[symbol for symbol in pairs if symbol in selected]
-    ticks,books,premiums=snapshot(mode)
-    # Prefer the live all-market WebSocket last price when the feed and symbol
-    # update are fresh; REST 24h statistics and book snapshots remain available.
-    try:
-        import market_streams
-        live=market_streams.snapshot(mode)
-        now_ms=int(time.time()*1000)
-        if live.get("connected") and live.get("updated_at") and now_ms-live["updated_at"]<=15000:
-            for item in live.get("prices",[]):
-                sym=item.get("symbol")
-                received=item.get("received_at")
-                if sym in ticks and received and now_ms-received<=15000 and item.get("price"):
-                    ticks[sym]["lastPrice"]=item["price"]
-    except Exception:
-        pass
-    candidates=[s for s in pairs if s in ticks]
+            raise ValueError("Select at least one active pair, or choose all active pairs.")
+        selected = set(requested)
+        pairs = [symbol for symbol in pairs if symbol in selected]
+
+    ticks, books, premiums = snapshot(mode)
+    candidates = [symbol for symbol in pairs if symbol in ticks]
+    stream_timeframes = list(dict.fromkeys(list(timeframes) + ["1h", "4h"]))
+    import candle_streams
+    priorities = {symbol: float(ticks[symbol].get("quoteVolume", 0) or 0) for symbol in candidates}
+    covered = set(candle_streams.subscribe_universe(mode, candidates, stream_timeframes, priorities) or [])
+    candidates = [symbol for symbol in candidates if symbol in covered]
+
+    # A symbol becomes eligible as soon as at least one selected timeframe has
+    # a complete, fresh 55-candle WebSocket buffer. No REST cold-start seed.
+    ready = []
+    for symbol in candidates:
+        if any(
+            (rows := candle_streams.get_rows(mode, symbol, tf)) is not None
+            and len(rows) >= 55
+            and candle_streams.is_fresh(mode, symbol, tf)
+            for tf in timeframes if tf != "1s"
+        ):
+            ready.append(symbol)
+    candidates = ready
+    candidates.sort(key=lambda symbol: float(ticks[symbol].get("quoteVolume", 0) or 0), reverse=True)
+
     with LIVE_CONTEXT_LOCK:
-        LIVE_CONTEXT[mode] = {"quote":quote,"timeframes":list(timeframes),"strategies":list(strategies),"capital":capital,"risk_pct":risk_pct,"leverage":leverage,"min_score":min_score,"ticks":{s:dict(ticks[s]) for s in candidates},"books":{s:dict(books[s]) for s in candidates},"premiums":{s:dict(premiums.get(s,{}) or {}) for s in candidates},"oi_changes":{},"symbols":list(candidates)}
-    # Rank candle subscriptions by 24h quote volume. Scan scoring below is limited to
-    # fresh candles in this bounded WebSocket subset; no per-symbol kline REST fallback.
-    stream_timeframes=list(dict.fromkeys(list(timeframes)+["1h","4h"]))
-    try:
-        import candle_streams
-        priorities={s:float(ticks[s].get("quoteVolume",0) or 0) for s in candidates}
-        candle_coverage=candle_streams.subscribe_universe(mode,candidates,stream_timeframes,priorities)
-        covered=set(candle_coverage or [])
-        candidates=[s for s in candidates if s in covered]
-        # Process the best liquidity first; preserve the stream coverage selection itself.
-        candidates.sort(key=lambda s:float(ticks[s].get("quoteVolume",0) or 0),reverse=True)
-    except Exception:
-        candidates=[]
-    with LIVE_CONTEXT_LOCK:
-        if mode in LIVE_CONTEXT:
-            LIVE_CONTEXT[mode]["symbols"]=list(candidates)
-            LIVE_CONTEXT[mode]["ticks"]={s:dict(ticks[s]) for s in candidates}
-            LIVE_CONTEXT[mode]["books"]={s:dict(books[s]) for s in candidates}
-            LIVE_CONTEXT[mode]["premiums"]={s:dict(premiums.get(s,{}) or {}) for s in candidates}
-        # No per-symbol REST candle or open-interest requests are made.
-        oi_change=None; oi_value=None
+        LIVE_CONTEXT[mode] = {
+            "quote": quote, "timeframes": list(timeframes), "strategies": list(strategies),
+            "capital": capital, "risk_pct": risk_pct, "leverage": leverage, "min_score": min_score,
+            "ticks": {symbol: dict(ticks[symbol]) for symbol in candidates},
+            "books": {symbol: dict(books.get(symbol, {})) for symbol in candidates},
+            "premiums": {symbol: dict(premiums.get(symbol, {}) or {}) for symbol in candidates},
+            "oi_changes": {}, "symbols": list(candidates),
+        }
+
+    results = []
+    def work(symbol):
+        if cancel_check and cancel_check():
+            return []
+        actual_quote = next((q for q in ("USDT", "USDC", "USD") if symbol.endswith(q)), quote)
+        # Open-interest history is deliberately omitted: no per-symbol REST fan-out.
+        oi_change = None
         with LIVE_CONTEXT_LOCK:
-            if mode in LIVE_CONTEXT: LIVE_CONTEXT[mode]["oi_changes"][sym]=oi_change
-        # Normal scans are WebSocket-first: symbols/timeframes without fresh subscribed candles are skipped rather than triggering per-symbol REST klines.
-        rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books.get(sym,{}),premiums.get(sym,{}),capital,risk_pct,leverage,min_score,oi_change,allow_rest=False)
-        return rows
-    # Bounded rolling work queue + shared throttle. Do not enqueue the entire
-    # exchange universe: keep at most one small batch in memory, stop scheduling
-    # immediately on cancellation or a REST circuit-breaker trip, and let only
-    # the currently in-flight requests finish.
-    # Process one symbol at a time; the shared IP-weight scheduler remains the final guard.
-    worker_count=1
+            if mode in LIVE_CONTEXT:
+                LIVE_CONTEXT[mode]["oi_changes"][symbol] = oi_change
+        return scan_pair(
+            mode, actual_quote, symbol, timeframes, strategies, ticks[symbol],
+            books.get(symbol, {}), premiums.get(symbol, {}) or {}, capital, risk_pct,
+            leverage, min_score, oi_change, allow_rest=False
+        )
+
+    # One worker keeps CPU and memory bounded. The queue schedules only covered,
+    # ready symbols and stops promptly when the user cancels.
+    worker_count = 1
+    done = 0
     with ThreadPoolExecutor(max_workers=worker_count) as pool:
-        symbols_iter=iter(candidates)
-        pending={}
+        symbols_iter = iter(candidates)
+        pending = {}
         def submit_next():
             if cancel_check and cancel_check():
                 return False
             try:
-                symbol=next(symbols_iter)
+                symbol = next(symbols_iter)
             except StopIteration:
                 return False
-            pending[pool.submit(work,symbol)]=symbol
+            pending[pool.submit(work, symbol)] = symbol
             return True
-        for _ in range(worker_count):
-            if not submit_next():
-                break
-        done=0
-        rest_blocked=False
+        submit_next()
         while pending:
             if cancel_check and cancel_check():
                 for future in pending:
                     future.cancel()
                 break
-            completed,_=wait(tuple(pending),return_when=FIRST_COMPLETED)
+            completed, _ = wait(tuple(pending), return_when=FIRST_COMPLETED)
             for future in completed:
-                symbol=pending.pop(future)
+                symbol = pending.pop(future)
                 try:
                     results.extend(future.result())
-                except BinanceRestBlocked as exc:
-                    results.append({"mode":mode,"symbol":symbol,"error":str(exc)})
-                    rest_blocked=True
-                    break
                 except Exception as exc:
-                    results.append({"mode":mode,"symbol":symbol,"error":str(exc)})
-                done+=1
+                    results.append({"mode": mode, "symbol": symbol, "error": str(exc)})
+                done += 1
                 if progress:
-                    progress(done,len(candidates),results)
-            if rest_blocked or (cancel_check and cancel_check()):
+                    progress(done, len(candidates), results)
+            if cancel_check and cancel_check():
                 for future in pending:
                     future.cancel()
                 break
-            # Refill only the slots that have actually completed. This avoids
-            # thousands of queued futures and prevents new work after a stop.
-            while len(pending)<worker_count and submit_next():
+            while len(pending) < worker_count and submit_next():
                 pass
-    results.sort(key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)
-    scan_error=next((x["error"] for x in results if x.get("error") and "Binance REST" in x["error"]),None)
-    return {"mode":mode,"quote_asset":quote,"total_pairs":len(candidates),"universe_pairs":universe_count,
-            "selected_pairs":len(candidates),"requested_pairs":len(pairs),"candle_coverage_pairs":len(candidates),"discovered_pairs":universe_count,"processed":done,"signals":results,"error":scan_error,
-            "generated_at":int(time.time()*1000)}
+
+    results.sort(key=lambda row: (row.get("qualified", False), row.get("score", 0), row.get("quote_volume_24h", 0)), reverse=True)
+    return {
+        "mode": mode, "quote_asset": quote, "total_pairs": len(candidates),
+        "universe_pairs": universe_count, "selected_pairs": len(candidates),
+        "requested_pairs": len(pairs), "candle_coverage_pairs": len(candidates),
+        "discovered_pairs": universe_count, "processed": done, "signals": results,
+        "error": None, "generated_at": int(time.time() * 1000),
+    }
 
 def live_prices(mode: str):
     import market_streams
