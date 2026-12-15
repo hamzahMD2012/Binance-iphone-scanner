@@ -23,7 +23,7 @@ class ScanReadinessTests(unittest.TestCase):
              patch("scanner_engine.scan_pair", return_value=[{"qualified": False}]) as scan_pair:
             result = scanner_engine.run_scan(
                 mode, "USDT", tfs or ["1m"], ["trend_pullback"],
-                1000, .5, 1, 65
+                1000, .5, 1, 65, warmup_timeout_seconds=0
             )
             return result, scan_pair
 
