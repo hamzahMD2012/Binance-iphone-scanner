@@ -1259,17 +1259,31 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
 
     # A symbol becomes eligible as soon as at least one selected timeframe has
     # a complete, fresh 55-candle WebSocket buffer. No REST cold-start seed.
+    # Record readiness by timeframe so a cold start is reported as warm-up,
+    # not misleadingly as a completed scan with zero pairs and zero signals.
+    requested_tfs = [tf for tf in timeframes if tf != "1s"]
+    readiness = {tf: {"ready": 0, "with_rows": 0, "fresh": 0, "max_rows": 0}
+                 for tf in requested_tfs}
     ready = []
     for symbol in candidates:
-        if any(
-            (rows := candle_streams.get_rows(mode, symbol, tf)) is not None
-            and len(rows) >= 55
-            and candle_streams.is_fresh(mode, symbol, tf)
-            for tf in timeframes if tf != "1s"
-        ):
+        symbol_ready = False
+        for tf in requested_tfs:
+            rows = candle_streams.get_rows(mode, symbol, tf)
+            is_fresh = candle_streams.is_fresh(mode, symbol, tf)
+            if rows is not None:
+                readiness[tf]["with_rows"] += 1
+                readiness[tf]["max_rows"] = max(readiness[tf]["max_rows"], len(rows))
+            if is_fresh:
+                readiness[tf]["fresh"] += 1
+            if rows is not None and len(rows) >= 55 and is_fresh:
+                readiness[tf]["ready"] += 1
+                symbol_ready = True
+        if symbol_ready:
             ready.append(symbol)
+    ticker_candidate_count = len(candidates)
     candidates = ready
     candidates.sort(key=lambda symbol: float(ticks[symbol].get("quoteVolume", 0) or 0), reverse=True)
+    candle_health = candle_streams.health(mode)
 
     with LIVE_CONTEXT_LOCK:
         LIVE_CONTEXT[mode] = {
@@ -1340,9 +1354,15 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     return {
         "mode": mode, "quote_asset": quote, "total_pairs": len(candidates),
         "universe_pairs": universe_count, "selected_pairs": len(candidates),
-        "requested_pairs": len(pairs), "candle_coverage_pairs": len(candidates),
+        "requested_pairs": len(pairs), "ticker_candidates": ticker_candidate_count,
+        "candle_coverage_pairs": len(covered), "candle_ready_pairs": len(candidates),
+        "candle_readiness": readiness, "candle_feed": candle_health,
         "discovered_pairs": universe_count, "processed": done, "signals": results,
-        "error": None, "generated_at": int(time.time() * 1000),
+        "error": (f"No pairs are scan-ready: {ticker_candidate_count} ticker candidates, "
+                  f"{len(covered)} candle-covered, 0 with 55 fresh candles. "
+                  "This REST-free service must warm its WebSocket candle buffers; "
+                  "no historical candles were downloaded.") if not candidates else None,
+        "generated_at": int(time.time() * 1000),
     }
 
 def live_prices(mode: str):
