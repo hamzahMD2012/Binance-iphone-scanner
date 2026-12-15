@@ -28,10 +28,8 @@ class ScanRequest(BaseModel):
     quote_asset:str='USDT'
 
 def fetch_json(url,params=None,timeout=12):
-    # Route every legacy scan/monitor request through the same instance-wide
-    # Binance IP-weight scheduler used by the V2 scanner.
-    import scanner_engine
-    return scanner_engine.get_json(url,params=params,timeout=timeout,cache_ttl=2)
+    # Fail closed: legacy per-symbol REST data access is not part of this build.
+    raise RuntimeError("Direct Binance REST market-data fetching is disabled. Use public WebSocket caches.")
 
 def candles(mode,symbol,interval,limit):
     base=FUT if mode=='Futures' else SPOT
