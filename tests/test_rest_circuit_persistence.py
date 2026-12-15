@@ -65,6 +65,23 @@ class RestCircuitPersistenceTests(unittest.TestCase):
                 self.assertTrue(health["recovery_required"])
                 self.assertFalse(health["rest_available"])
 
+    def test_corrupt_state_fails_closed_until_recovery_probe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "rest-circuit.json"
+            state_path.write_text("not-json", encoding="utf-8")
+            with patch.object(scanner_engine, "REST_STATE_PATH", state_path):
+                with scanner_engine.REST_CIRCUIT_LOCK:
+                    scanner_engine.REST_BLOCKED_UNTIL = 0
+                    scanner_engine.REST_BLOCK_STATUS = None
+                    scanner_engine.REST_BLOCK_REASON = None
+                    scanner_engine.REST_BLOCKED_AT = None
+                    scanner_engine.REST_RECOVERY_VERIFIED = False
+                    scanner_engine._load_rest_block()
+                health = scanner_engine.rest_health()
+                self.assertTrue(health["recovery_required"])
+                self.assertFalse(health["rest_available"])
+                self.assertIn("unreadable", health["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
