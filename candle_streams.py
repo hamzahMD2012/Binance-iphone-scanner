@@ -28,8 +28,8 @@ LOCK=threading.RLock()
 CACHE: dict[tuple[str,str,str],list[list[Any]]]={}
 LAST_WS: dict[tuple[str,str,str],int]={}
 STATUS={
- "Spot":{"connected":False,"connections":0,"connected_shards":0,"streams":0,"coverage_symbols":0,"updated_at":None,"error":None},
- "Futures":{"connected":False,"connections":0,"connected_shards":0,"streams":0,"coverage_symbols":0,"updated_at":None,"error":None},
+ "Spot":{"connected":False,"connections":0,"connected_shards":0,"streams":0,"coverage_symbols":0,"updated_at":None,"error":None,"last_open_at":None,"last_disconnect_at":None,"last_close_code":None,"last_close_reason":None,"reconnect_delay_seconds":None},
+ "Futures":{"connected":False,"connections":0,"connected_shards":0,"streams":0,"coverage_symbols":0,"updated_at":None,"error":None,"last_open_at":None,"last_disconnect_at":None,"last_close_code":None,"last_close_reason":None,"reconnect_delay_seconds":None},
 }
 CONFIG={}
 THREADS={}
@@ -84,6 +84,7 @@ def _worker(mode: str):
    backoff=10
    with LOCK:
     opened=True; STATUS[mode]["connected_shards"]=1; STATUS[mode]["connected"]=True; STATUS[mode]["error"]=None
+    STATUS[mode]["last_open_at"]=int(time.time()*1000); STATUS[mode]["reconnect_delay_seconds"]=None
    # One subscription control message per connection, below Binance inbound limits.
    ws.send(json.dumps({"method":"SUBSCRIBE","params":streams,"id":1}))
    timer=threading.Timer(ROTATE_SECONDS,ws.close); timer.daemon=True; timer.start()
@@ -100,6 +101,11 @@ def _worker(mode: str):
    with LOCK:
     if opened: STATUS[mode]["connected_shards"]=0; opened=False
     STATUS[mode]["connected"]=False
+    STATUS[mode]["last_disconnect_at"]=int(time.time()*1000)
+    STATUS[mode]["last_close_code"]=_code
+    STATUS[mode]["last_close_reason"]=str(_msg or "")[:180]
+    if _code is not None or _msg:
+     STATUS[mode]["error"]=f"WebSocket closed ({_code}): {str(_msg or '')[:160]}"
   try:
    app=websocket.WebSocketApp(base,on_open=on_open,on_message=on_message,on_error=on_error,on_close=on_close)
    with LOCK: SOCKETS[mode]=app
@@ -111,7 +117,9 @@ def _worker(mode: str):
    STATUS[mode]["connected"]=False
    current=CONFIG.get(mode); changed=bool(current and current.get("version")!=version)
   if changed: backoff=1; continue
-  time.sleep(min(backoff,300)*random.uniform(.8,1.2))
+  delay=min(backoff,300)*random.uniform(.8,1.2)
+  with LOCK: STATUS[mode]["reconnect_delay_seconds"]=round(delay,1)
+  time.sleep(delay)
   backoff=min(backoff*2,300)
 
 def subscribe_universe(mode: str,symbols: list[str],timeframes: list[str],priorities: dict|None=None):

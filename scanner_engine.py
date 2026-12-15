@@ -1235,7 +1235,8 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
 
 def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str], capital: float,
              risk_pct: float, leverage: int, min_score: int, progress=None, cancel_check=None,
-             selected_symbols: list[str] | None = None):
+             selected_symbols: list[str] | None = None, warmup_timeout_seconds: float = 3600,
+             warmup_poll_seconds: float = 5):
     """Run a read-only scan using only fresh public WebSocket caches."""
     pairs = universe(mode, quote)
     universe_count = len(pairs)
@@ -1251,25 +1252,90 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
 
     ticks, books, premiums = snapshot(mode)
     candidates = [symbol for symbol in pairs if symbol in ticks]
+    ticker_candidate_count = len(candidates)
+    # Immediate first-pass ranking from the already-running public ticker/book/
+    # premium WebSocket caches. This is explicitly a momentum watchlist, not a
+    # candle-confirmed strategy signal or a trade recommendation.
+    def _momentum_candidates(symbols):
+        ranked = []
+        for symbol in symbols:
+            tick = ticks.get(symbol, {}) or {}
+            book = books.get(symbol, {}) or {}
+            premium = premiums.get(symbol, {}) or {}
+            try:
+                price = float(tick.get("lastPrice") or 0)
+                change = float(tick.get("priceChangePercent") or 0)
+                volume = float(tick.get("quoteVolume") or 0)
+                bid = float(book.get("bidPrice") or 0)
+                ask = float(book.get("askPrice") or 0)
+            except (TypeError, ValueError):
+                continue
+            if price <= 0:
+                continue
+            spread = ((ask - bid) / ((ask + bid) / 2) * 10000) if bid > 0 and ask >= bid else None
+            # Transparent heuristic components; unavailable spread is omitted
+            # and the score is normalized over only the available components.
+            move_score = min(40.0, abs(change) / 10.0 * 40.0)
+            volume_score = min(35.0, max(0.0, np.log10(max(volume, 1.0) / 100000.0)) / np.log10(500.0) * 35.0)
+            components = {"24h_move": round(move_score, 1), "24h_quote_volume": round(volume_score, 1)}
+            weights = {"24h_move": 0.55, "24h_quote_volume": 0.45}
+            if spread is not None:
+                components["spread_quality"] = round(max(0.0, 25.0 * (1.0 - min(spread, 50.0) / 50.0)), 1)
+                weights = {"24h_move": 0.40, "24h_quote_volume": 0.35, "spread_quality": 0.25}
+            score = sum(components[k] / (40.0 if k == "24h_move" else 35.0 if k == "24h_quote_volume" else 25.0) * 100 * w for k, w in weights.items()) / sum(weights.values())
+            ranked.append({
+                "symbol": symbol, "price": price, "change_24h_pct": change,
+                "quote_volume_24h": volume, "spread_bps": round(spread, 2) if spread is not None else None,
+                "side_bias": ("BULLISH" if change > 0 else "BEARISH" if change < 0 else "NEUTRAL"),
+                "momentum_score": round(score, 1), "components": components,
+                "funding_pct": (float(premium.get("lastFundingRate")) * 100) if premium.get("lastFundingRate") is not None else None,
+                "mark_price": float(premium.get("markPrice")) if premium.get("markPrice") is not None else None,
+                "observed_at": tick.get("received_at"), "classification": "MOMENTUM WATCHLIST · NOT CANDLE CONFIRMED",
+            })
+        return sorted(ranked, key=lambda x: (x["momentum_score"], x["quote_volume_24h"]), reverse=True)[:50]
+    momentum_candidates = _momentum_candidates(candidates)
     stream_timeframes = list(dict.fromkeys(list(timeframes) + ["1h", "4h"]))
     import candle_streams
     priorities = {symbol: float(ticks[symbol].get("quoteVolume", 0) or 0) for symbol in candidates}
-    covered = set(candle_streams.subscribe_universe(mode, candidates, stream_timeframes, priorities) or [])
+    covered = set(candle_streams.subscribe_universe(mode, candidates, stream_timeframes, priorities) or []).intersection(candidates)
     candidates = [symbol for symbol in candidates if symbol in covered]
 
-    # A symbol becomes eligible as soon as at least one selected timeframe has
-    # a complete, fresh 55-candle WebSocket buffer. No REST cold-start seed.
+    # Live Scan is deliberately independent of the historical-data collector.
+    # It reads only already-arrived public WebSocket candles and never waits for
+    # history downloads or a candle warm-up timer. Backtest owns historical data.
+    requested_tfs = [tf for tf in timeframes if tf != "1s"]
+    if not requested_tfs:
+        raise ValueError("Select at least one candle timeframe; 1-second mode is price refresh only.")
+
+    readiness = {tf: {"ready": 0, "with_rows": 0, "fresh": 0, "max_rows": 0} for tf in requested_tfs}
     ready = []
     for symbol in candidates:
-        if any(
-            (rows := candle_streams.get_rows(mode, symbol, tf)) is not None
-            and len(rows) >= 55
-            and candle_streams.is_fresh(mode, symbol, tf)
-            for tf in timeframes if tf != "1s"
-        ):
+        symbol_ready = False
+        for tf in requested_tfs:
+            rows = candle_streams.get_rows(mode, symbol, tf)
+            fresh = candle_streams.is_fresh(mode, symbol, tf)
+            if rows is not None:
+                readiness[tf]["with_rows"] += 1
+                readiness[tf]["max_rows"] = max(readiness[tf]["max_rows"], len(rows))
+            if fresh:
+                readiness[tf]["fresh"] += 1
+            # scan_pair requires at least 50 rows; use that exact threshold.
+            if rows is not None and len(rows) >= 50 and fresh:
+                readiness[tf]["ready"] += 1
+                symbol_ready = True
+        if symbol_ready:
             ready.append(symbol)
+
     candidates = ready
     candidates.sort(key=lambda symbol: float(ticks[symbol].get("quoteVolume", 0) or 0), reverse=True)
+    candle_health = candle_streams.health(mode)
+    warmup_elapsed_seconds = 0
+    if progress:
+        progress(0, len(candidates), [], "scanning" if candidates else "completed", {
+            "ticker_candidates": ticker_candidate_count,
+            "candle_coverage_pairs": len(covered), "candle_ready_pairs": len(candidates),
+            "candle_readiness": readiness, "warmup_elapsed_seconds": 0, "momentum_candidates": momentum_candidates,
+        })
 
     with LIVE_CONTEXT_LOCK:
         LIVE_CONTEXT[mode] = {
@@ -1338,11 +1404,15 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
 
     results.sort(key=lambda row: (row.get("qualified", False), row.get("score", 0), row.get("quote_volume_24h", 0)), reverse=True)
     return {
-        "mode": mode, "quote_asset": quote, "total_pairs": len(candidates),
+        "mode": mode, "quote_asset": quote, "total_pairs": len(candidates), "momentum_candidates": momentum_candidates,
         "universe_pairs": universe_count, "selected_pairs": len(candidates),
-        "requested_pairs": len(pairs), "candle_coverage_pairs": len(candidates),
+        "requested_pairs": len(pairs), "ticker_candidates": ticker_candidate_count,
+        "candle_coverage_pairs": len(covered), "candle_ready_pairs": len(candidates),
+        "candle_readiness": readiness, "candle_feed": candle_health,
         "discovered_pairs": universe_count, "processed": done, "signals": results,
-        "error": None, "generated_at": int(time.time() * 1000),
+        "warmup_elapsed_seconds": warmup_elapsed_seconds,
+        "error": ("No live ticker candidates were available from the public WebSocket feed (0 ticker candidates)." if ticker_candidate_count == 0 else f"No candle streams are assigned: {ticker_candidate_count} ticker candidates, 0 candle-covered." if len(covered) == 0 else "No pair currently has 50 fresh live WebSocket candles. Live Scan does not download historical data; use the separate Backtesting historical-data workflow for history." if not candidates and not (cancel_check and cancel_check()) else "Scan stopped before any pair was ready." if cancel_check and cancel_check() and not candidates else None),
+        "generated_at": int(time.time() * 1000),
     }
 
 def live_prices(mode: str):

@@ -237,7 +237,6 @@ def _start_all_market_scan_reserved(payload: dict, job_token: str):
             with SCAN_ALL_LOCK: SCAN_ALL['error']=str(exc)
         finally:
             with SCAN_ALL_LOCK: SCAN_ALL['running']=False; SCAN_ALL['done']=True; SCAN_ALL['updated_at']=int(time.time()*1000)
-            _release_global_job(job_token)
     try:
         threading.Thread(target=worker, name='binance-all-market-scan', daemon=True).start()
     except Exception:
@@ -263,7 +262,7 @@ def _v2_state(session):
     if session not in ("full-spot","full-futures","bull-spot","bull-futures"): raise HTTPException(400,"Invalid scan session")
     with V2_SCAN_LOCK:
         if session not in V2_SCAN_SESSIONS:
-            V2_SCAN_SESSIONS[session]={"running":False,"done":False,"error":None,"progress":0,"total":0,"mode":"Futures" if session.endswith("futures") else "Spot","session":session,"quote_asset":None,"signals":[],"generated_at":None,"timeframes":[],"strategies":[],"started_at":None}
+            V2_SCAN_SESSIONS[session]={"running":False,"done":False,"error":None,"progress":0,"total":0,"mode":"Futures" if session.endswith("futures") else "Spot","session":session,"quote_asset":None,"signals":[],"generated_at":None,"timeframes":[],"strategies":[],"started_at":None,"stage":"idle","ticker_candidates":0,"candle_coverage_pairs":0,"candle_ready_pairs":0,"candle_readiness":{},"warmup_elapsed_seconds":0}
         return V2_SCAN_SESSIONS[session]
 @app.get("/api/v2/universe")
 def v2_universe(mode: str = "Spot", quote_asset: str = "USDT"):
@@ -287,14 +286,11 @@ def v2_universe(mode: str = "Spot", quote_asset: str = "USDT"):
 
 @app.post("/api/v2/scan/start")
 def v2_scan_start(payload: dict):
-    token = _claim_global_job('v2-market-scan')
-    try:
-        return _v2_scan_start_reserved(payload, token)
-    except Exception:
-        _release_global_job(token)
-        raise
+    # Live scanning has its own lifecycle and must not contend with the
+    # independent historical-data/backtesting workflow.
+    return _v2_scan_start_reserved(payload, None)
 
-def _v2_scan_start_reserved(payload: dict, job_token: str):
+def _v2_scan_start_reserved(payload: dict, job_token: str | None = None):
     mode=str(payload.get("mode","Spot")).title(); quote=str(payload.get("quote_asset","USDT")).upper()
     session=str(payload.get("session") or ("full-"+mode.lower()))
     expected="Futures" if session.endswith("futures") else "Spot"
@@ -305,8 +301,8 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
     if mode=="Futures" and quote=="USD": raise HTTPException(400,"Choose USDT or USDC for USD-M perpetual Futures.")
     # Live scans use public WebSocket ticker, book/funding and candle caches.
     # Binance REST ban state must never gate this zero-REST path.
-    if BACKTEST.get("running") or SCAN_ALL.get("running"):
-        raise HTTPException(409,"Another scanner/backtest job is active. Wait for it to finish before starting a scan.")
+    if SCAN_ALL.get("running"):
+        raise HTTPException(409,"A legacy market scan is active. Wait for it to finish before starting a live scan.")
     if not tfs or any(x not in intraday_engine.TIMEFRAMES for x in tfs): raise HTTPException(400,"Choose supported candle timeframes.")
     if not strategies or any(x not in intraday_engine.STRATEGIES for x in strategies): raise HTTPException(400,"Choose at least one valid scoring setup")
     selected_symbols=payload.get("symbols")
@@ -337,26 +333,28 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
             raise HTTPException(409,f"Another market scan is active ({V2_ACTIVE_SESSION}). Wait for it to finish.")
         if state["running"]:
             raise HTTPException(409,f"{session} scan is already running")
-        state.update(running=True,done=False,error=None,progress=0,total=0,mode=mode,session=session,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,selected_symbols=selected_symbols,started_at=now_ms,last_progress_at=now_ms,scan_token=scan_token,finished_at=None,stop_requested=False)
+        state.update(running=True,done=False,error=None,progress=0,total=0,mode=mode,session=session,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,selected_symbols=selected_symbols,started_at=now_ms,last_progress_at=now_ms,scan_token=scan_token,finished_at=None,stop_requested=False,stage="starting",ticker_candidates=0,candle_coverage_pairs=0,candle_ready_pairs=0,candle_readiness={},warmup_elapsed_seconds=0,momentum_candidates=[])
         V2_CANCEL_EVENTS[session]=threading.Event()
         cancel_event=V2_CANCEL_EVENTS[session]
         V2_ACTIVE_SESSION=session
     progress_last={"done":0,"at":0.0}
-    def progress(done,total,rows):
+    def progress(done,total,rows,stage=None,diagnostics=None):
         now=time.monotonic()
-        if done<total and done-progress_last["done"]<10 and now-progress_last["at"]<1.5: return
+        if stage is None and done<total and done-progress_last["done"]<10 and now-progress_last["at"]<1.5: return
         progress_last.update(done=done,at=now)
         top=sorted((x for x in rows if not x.get("error")),key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)[:1200]
         with V2_SCAN_LOCK:
             if state.get("scan_token")==scan_token and state.get("running"):
                 state.update(progress=done,total=total,signals=top,last_progress_at=int(time.time()*1000))
+                if stage is not None: state["stage"]=stage
+                if diagnostics: state.update({k:v for k,v in diagnostics.items() if k in ("ticker_candidates","candle_coverage_pairs","candle_ready_pairs","candle_readiness","warmup_elapsed_seconds","momentum_candidates")})
     def worker():
         global V2_ACTIVE_SESSION
         try:
             result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress,cancel_check=cancel_event.is_set,selected_symbols=selected_symbols)
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token:
-                    state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],error=result.get("error"),generated_at=result["generated_at"],last_progress_at=int(time.time()*1000))
+                    state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],error=result.get("error"),generated_at=result["generated_at"],last_progress_at=int(time.time()*1000),stage="completed",ticker_candidates=result.get("ticker_candidates",0),candle_coverage_pairs=result.get("candle_coverage_pairs",0),candle_ready_pairs=result.get("candle_ready_pairs",0),candle_readiness=result.get("candle_readiness",{}),warmup_elapsed_seconds=result.get("warmup_elapsed_seconds",0),momentum_candidates=result.get("momentum_candidates",[]))
         except Exception as e:
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token: state["error"]=str(e)
@@ -364,11 +362,12 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token:
                     stopped=cancel_event.is_set()
-                    state.update(running=False,done=True,finished_at=int(time.time()*1000),stop_requested=stopped)
+                    state.update(running=False,done=True,finished_at=int(time.time()*1000),stop_requested=stopped,stage="stopped" if stopped else "completed")
                     if stopped: state["error"]="Stopped by user. Partial results are preserved."
                     if V2_ACTIVE_SESSION==session: V2_ACTIVE_SESSION=None
                     V2_CANCEL_EVENTS.pop(session,None)
-            _release_global_job(job_token)
+            if job_token:
+                _release_global_job(job_token)
     try:
         threading.Thread(target=worker,name="binance-"+session,daemon=True).start()
     except Exception:
@@ -579,8 +578,8 @@ def _start_backtest_reserved(payload:dict, job_token: str):
     if health['blocked']:
         raise HTTPException(503, f"Binance REST paused (HTTP {health['status']}); retry in {health['retry_in_seconds']}s.")
     if BACKTEST['running']: raise HTTPException(409,'A backtest is already running')
-    if V2_ACTIVE_SESSION is not None or SCAN_ALL.get("running"):
-        raise HTTPException(409,"A live scanner is active. Stop or finish it before starting a REST-intensive backtest.")
+    if SCAN_ALL.get("running"):
+        raise HTTPException(409,"A legacy scan is active. Wait for it to finish before starting backtesting.")
     days=int(payload.get('days',180))
     raw_symbols=payload.get('symbols',['BTCUSDT','ETHUSDT','SOLUSDT'])
     if not isinstance(raw_symbols,list) or not raw_symbols or len(raw_symbols)>10:
