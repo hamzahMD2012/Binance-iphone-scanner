@@ -13,11 +13,15 @@ class RestControllerTests(unittest.TestCase):
             scanner_engine.REST_BLOCKED_UNTIL,
             scanner_engine.REST_BLOCK_STATUS,
             scanner_engine.REST_BLOCK_REASON,
+            scanner_engine.REST_BLOCKED_AT,
+            scanner_engine.REST_RECOVERY_VERIFIED,
         )
         with scanner_engine.REST_CIRCUIT_LOCK:
             scanner_engine.REST_BLOCKED_UNTIL = 0
             scanner_engine.REST_BLOCK_STATUS = None
             scanner_engine.REST_BLOCK_REASON = None
+            scanner_engine.REST_BLOCKED_AT = None
+            scanner_engine.REST_RECOVERY_VERIFIED = False
         with scanner_engine.REQUEST_LOCK:
             scanner_engine.NEXT_REQUEST_AT = 0.0
             scanner_engine.RATE_LIMIT_UNTIL = 0.0
@@ -30,7 +34,9 @@ class RestControllerTests(unittest.TestCase):
         with scanner_engine.REST_CIRCUIT_LOCK:
             (scanner_engine.REST_BLOCKED_UNTIL,
              scanner_engine.REST_BLOCK_STATUS,
-             scanner_engine.REST_BLOCK_REASON) = self.original
+             scanner_engine.REST_BLOCK_REASON,
+             scanner_engine.REST_BLOCKED_AT,
+             scanner_engine.REST_RECOVERY_VERIFIED) = self.original
 
     def test_successful_request_is_audited(self):
         response = Mock(status_code=200, headers={"X-MBX-USED-WEIGHT-1M": "12"})
