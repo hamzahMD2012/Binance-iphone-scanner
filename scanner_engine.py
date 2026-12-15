@@ -1330,26 +1330,83 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         raise ValueError("Select at least one candle timeframe; 1-second mode is price refresh only.")
 
     minimum_rows = strategy_min_bars(strategies)
-    readiness = {tf: {"ready": 0, "with_rows": 0, "fresh": 0, "max_rows": 0,
-                      "required_rows": minimum_rows, "selected_strategies": list(strategies)} for tf in requested_tfs}
+    candle_strategies = [name for name in strategies if name not in OI_STRATEGIES]
+    readiness = {}
+    for tf in requested_tfs:
+        per_strategy = {}
+        for name in strategies:
+            if name in OI_STRATEGIES:
+                per_strategy[name] = {
+                    "dependency": "open_interest_history",
+                    "status": "unavailable",
+                    "reason": "Live Scan does not currently retain open-interest history; no REST backfill is used.",
+                    "required_completed_bars": None, "required_raw_rows": None,
+                    "ready": 0, "buffered": 0, "fresh": 0, "max_completed_bars": 0,
+                }
+            else:
+                required = STRATEGY_MIN_BARS.get(name, 50)
+                per_strategy[name] = {
+                    "dependency": "ohlcv",
+                    "status": "warming_up",
+                    "reason": None,
+                    "required_completed_bars": required,
+                    "required_raw_rows": required + 1,
+                    "ready": 0, "buffered": 0, "fresh": 0, "max_completed_bars": 0,
+                }
+        readiness[tf] = {
+            "ready": 0, "with_rows": 0, "fresh": 0, "max_rows": 0,
+            "max_completed_bars": 0, "required_rows": minimum_rows + 1 if minimum_rows is not None else None,
+            "selected_strategies": list(strategies), "strategy_readiness": per_strategy,
+        }
     ready = []
     for symbol in candidates:
         symbol_ready = False
         for tf in requested_tfs:
             rows = candle_streams.get_rows(mode, symbol, tf)
             fresh = candle_streams.is_fresh(mode, symbol, tf)
+            raw_rows = len(rows) if rows is not None else 0
+            completed_rows = max(0, raw_rows - 1)  # the newest WebSocket kline may still be open
             if rows is not None:
                 readiness[tf]["with_rows"] += 1
-                readiness[tf]["max_rows"] = max(readiness[tf]["max_rows"], len(rows))
+                readiness[tf]["max_rows"] = max(readiness[tf]["max_rows"], raw_rows)
+            readiness[tf]["max_completed_bars"] = max(readiness[tf]["max_completed_bars"], completed_rows)
             if fresh:
                 readiness[tf]["fresh"] += 1
-            # candles() drops the active row for confirmed signals, so the WS cache
-            # needs one extra raw row beyond the selected strategy's completed-bar minimum.
-            if minimum_rows is not None and rows is not None and len(rows) >= minimum_rows + 1 and fresh:
+            for name in candle_strategies:
+                item = readiness[tf]["strategy_readiness"][name]
+                item["max_completed_bars"] = max(item["max_completed_bars"], completed_rows)
+                if raw_rows:
+                    item["buffered"] += 1
+                if fresh:
+                    item["fresh"] += 1
+                if fresh and raw_rows >= item["required_raw_rows"]:
+                    item["ready"] += 1
+            # A pair is scan-ready if at least one selected candle strategy has
+            # enough completed bars and a fresh feed on at least one timeframe.
+            tf_ready = any(
+                readiness[tf]["strategy_readiness"][name]["ready"] > 0
+                for name in candle_strategies
+            )
+            if tf_ready:
                 readiness[tf]["ready"] += 1
                 symbol_ready = True
         if symbol_ready:
             ready.append(symbol)
+
+    for tf, tf_data in readiness.items():
+        for name, item in tf_data["strategy_readiness"].items():
+            if item["dependency"] == "ohlcv":
+                item["status"] = "ready" if item["ready"] else "warming_up"
+                if item["ready"]:
+                    item["reason"] = None
+                else:
+                    deficit = max(0, item["required_completed_bars"] - item["max_completed_bars"])
+                    item["deficit_completed_bars"] = deficit
+                    item["reason"] = (
+                        f"Needs {item['required_completed_bars']} completed bars; "
+                        f"largest current buffer has {item['max_completed_bars']}."
+                        if deficit else "Waiting for a fresh candle update."
+                    )
 
     candidates = ready
     candidates.sort(key=lambda symbol: float(ticks[symbol].get("quoteVolume", 0) or 0), reverse=True)
