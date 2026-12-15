@@ -102,5 +102,13 @@ class ScanReadinessTests(unittest.TestCase):
         self.assertIsNotNone(result["error"])
         scan_pair.assert_not_called()
 
-if __name__ == "__main__":
+
+    def test_short_lookback_strategy_can_start_before_50_candles(self):
+        self.assertEqual(scanner_engine.strategy_min_bars(["vwap_reclaim"]), 20)
+        self.assertEqual(scanner_engine.strategy_min_bars(["liquidity_fvg"]), 6)
+        self.assertEqual(scanner_engine.strategy_min_bars(["trend_pullback"]), 50)
+
+    def test_oi_only_selection_is_not_misrepresented_as_candle_ready(self):
+        self.assertIsNone(scanner_engine.strategy_min_bars(["oi_acceleration", "oi_flush_reversal"]))
+\nif __name__ == "__main__":
     unittest.main()
