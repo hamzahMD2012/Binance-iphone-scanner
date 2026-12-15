@@ -1372,6 +1372,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
             readiness[tf]["max_completed_bars"] = max(readiness[tf]["max_completed_bars"], completed_rows)
             if fresh:
                 readiness[tf]["fresh"] += 1
+            symbol_tf_ready = False
             for name in candle_strategies:
                 item = readiness[tf]["strategy_readiness"][name]
                 item["max_completed_bars"] = max(item["max_completed_bars"], completed_rows)
@@ -1381,12 +1382,10 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                     item["fresh"] += 1
                 if fresh and raw_rows >= item["required_raw_rows"]:
                     item["ready"] += 1
+                    symbol_tf_ready = True
             # A pair is scan-ready if at least one selected candle strategy has
             # enough completed bars and a fresh feed on at least one timeframe.
-            tf_ready = any(
-                readiness[tf]["strategy_readiness"][name]["ready"] > 0
-                for name in candle_strategies
-            )
+            tf_ready = symbol_tf_ready
             if tf_ready:
                 readiness[tf]["ready"] += 1
                 symbol_ready = True
