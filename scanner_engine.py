@@ -65,26 +65,33 @@ REST_AUDIT_LOCK_PATH = REST_AUDIT_PATH.with_suffix(REST_AUDIT_PATH.suffix + ".lo
 
 def _load_rest_block():
     global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON, REST_BLOCKED_AT
-    global REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
+    global REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT, REST_RECOVERY_VERIFIED
     now_ms = int(time.time() * 1000)
-    candidates = []
-    try:
-        env_ms = int(os.getenv("BINANCE_REST_BLOCKED_UNTIL_MS", "0") or 0)
-        if env_ms > now_ms:
-            candidates.append({"blocked_until_ms": env_ms, "status": 418,
-                               "reason": "Operator-supplied Binance REST ban expiry"})
-    except (TypeError, ValueError):
-        pass
+    saved = {}
     try:
         if REST_STATE_PATH.exists():
-            saved = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
-            if int(saved.get("blocked_until_ms", 0)) > now_ms:
-                candidates.append(saved)
+            candidate = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
+            if isinstance(candidate, dict):
+                saved = candidate
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        # A corrupt/missing local state file must never prevent app startup.
+        # Corrupt state must not crash startup; the recovery guard remains fail-closed
+        # whenever an operator-supplied expiry indicates a prior restriction.
+        saved = {}
+    saved_until = int(saved.get("blocked_until_ms", 0) or 0)
+    env_ms = 0
+    try:
+        env_ms = int(os.getenv("BINANCE_REST_BLOCKED_UNTIL_MS", "0") or 0)
+    except (TypeError, ValueError):
         pass
-    if candidates:
-        saved = max(candidates, key=lambda x: int(x.get("blocked_until_ms", 0)))
+    if env_ms > saved_until:
+        saved = {
+            "blocked_until_ms": env_ms,
+            "status": 418,
+            "reason": "Operator-supplied Binance REST ban expiry",
+            "blocked_at_ms": min(env_ms, now_ms),
+            "recovery_verified": False,
+        }
+    if int(saved.get("blocked_until_ms", 0) or 0) > 0:
         REST_BLOCKED_UNTIL = int(saved["blocked_until_ms"]) / 1000.0
         REST_BLOCK_STATUS = saved.get("status", 418)
         REST_BLOCK_REASON = str(saved.get("reason") or "Persisted Binance REST restriction")
@@ -92,6 +99,8 @@ def _load_rest_block():
         REST_LAST_ENDPOINT = saved.get("last_endpoint")
         REST_LAST_STATUS = saved.get("last_status", REST_BLOCK_STATUS)
         REST_LAST_REQUEST_AT = saved.get("last_request_at_ms", REST_BLOCKED_AT)
+        REST_RECOVERY_VERIFIED = bool(saved.get("recovery_verified", False))
+
 
 def _persist_rest_block():
     """Atomically persist the longest active block for sibling worker processes."""
@@ -103,6 +112,7 @@ def _persist_rest_block():
         "last_endpoint": REST_LAST_ENDPOINT,
         "last_status": REST_LAST_STATUS,
         "last_request_at_ms": REST_LAST_REQUEST_AT,
+        "recovery_verified": bool(REST_RECOVERY_VERIFIED),
     }
     try:
         REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -128,7 +138,7 @@ def _persist_rest_block():
 
 
 def _refresh_rest_block_from_disk():
-    """Refresh process-local state from the shared file used by the backtest child."""
+    """Refresh ban expiry and recovery verification across workers on this instance."""
     try:
         REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
         with open(REST_STATE_LOCK_PATH, "a+", encoding="utf-8") as lock_file:
@@ -137,11 +147,24 @@ def _refresh_rest_block_from_disk():
                 saved = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        if not isinstance(saved, dict):
+            return
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return
     saved_until = int(saved.get("blocked_until_ms", 0) or 0) / 1000.0
+    saved_at = int(saved.get("blocked_at_ms", 0) or 0)
     with REST_CIRCUIT_LOCK:
-        if saved_until > REST_BLOCKED_UNTIL:
+        current_at = int(REST_BLOCKED_AT or 0)
+        if saved_at and (not current_at or saved_at >= current_at):
+            globals()["REST_BLOCKED_UNTIL"] = max(REST_BLOCKED_UNTIL, saved_until)
+            globals()["REST_BLOCK_STATUS"] = saved.get("status", 418)
+            globals()["REST_BLOCK_REASON"] = str(saved.get("reason") or "Persisted Binance REST restriction")
+            globals()["REST_BLOCKED_AT"] = saved.get("blocked_at_ms")
+            globals()["REST_LAST_ENDPOINT"] = saved.get("last_endpoint")
+            globals()["REST_LAST_STATUS"] = saved.get("last_status", REST_BLOCK_STATUS)
+            globals()["REST_LAST_REQUEST_AT"] = saved.get("last_request_at_ms", REST_BLOCKED_AT)
+            globals()["REST_RECOVERY_VERIFIED"] = bool(saved.get("recovery_verified", False))
+        elif saved_until > REST_BLOCKED_UNTIL:
             globals()["REST_BLOCKED_UNTIL"] = saved_until
             globals()["REST_BLOCK_STATUS"] = saved.get("status", 418)
             globals()["REST_BLOCK_REASON"] = str(saved.get("reason") or "Persisted Binance REST restriction")
@@ -149,6 +172,8 @@ def _refresh_rest_block_from_disk():
             globals()["REST_LAST_ENDPOINT"] = saved.get("last_endpoint")
             globals()["REST_LAST_STATUS"] = saved.get("last_status", REST_BLOCK_STATUS)
             globals()["REST_LAST_REQUEST_AT"] = saved.get("last_request_at_ms", REST_BLOCKED_AT)
+            globals()["REST_RECOVERY_VERIFIED"] = bool(saved.get("recovery_verified", False))
+
 
 _load_rest_block()
 
