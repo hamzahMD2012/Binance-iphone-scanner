@@ -1370,7 +1370,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         "candle_readiness": readiness, "candle_feed": candle_health,
         "discovered_pairs": universe_count, "processed": done, "signals": results,
         "warmup_elapsed_seconds": warmup_elapsed_seconds,
-        "error": ("No live ticker candidates were available from the public WebSocket feed (0 ticker candidates)." if ticker_candidate_count == 0 else f"No candle streams are assigned: {ticker_candidate_count} ticker candidates, 0 candle-covered." if len(covered) == 0 else "Candle warm-up timed out: no pair accumulated 55 fresh WebSocket candles. REST history remains disabled; choose a faster timeframe or allow more warm-up time." if warmup_timed_out else "Scan stopped during candle warm-up." if cancel_check and cancel_check() and not candidates else None),
+        "error": ("No live ticker candidates were available from the public WebSocket feed (0 ticker candidates)." if ticker_candidate_count == 0 else f"No candle streams are assigned: {ticker_candidate_count} ticker candidates, 0 candle-covered." if len(covered) == 0 else "No pair currently has 50 fresh live WebSocket candles. Live Scan does not download historical data; use the separate Backtesting historical-data workflow for history." if not candidates and not (cancel_check and cancel_check()) else "Scan stopped before any pair was ready." if cancel_check and cancel_check() and not candidates else None),
         "generated_at": int(time.time() * 1000),
     }
 
