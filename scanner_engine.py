@@ -647,7 +647,7 @@ def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_res
     fresh = candle_streams.is_fresh(mode, symbol, tf)
     if allow_rest:
         raise RuntimeError("Binance REST candle fallback is disabled; wait for WebSocket candle coverage.")
-    if not raw or len(raw) < 55 or (not allow_rest and not fresh): return None
+    if not raw or len(raw) < 6 or (not allow_rest and not fresh): return None
     cols = ["time","open","high","low","close","volume","close_time","quote_volume","trades","taker_base","taker_quote","ignore"]
     f = pd.DataFrame(raw, columns=cols)
     for c in ("open","high","low","close","volume","quote_volume","taker_base"):
