@@ -263,7 +263,7 @@ def _v2_state(session):
     if session not in ("full-spot","full-futures","bull-spot","bull-futures"): raise HTTPException(400,"Invalid scan session")
     with V2_SCAN_LOCK:
         if session not in V2_SCAN_SESSIONS:
-            V2_SCAN_SESSIONS[session]={"running":False,"done":False,"error":None,"progress":0,"total":0,"mode":"Futures" if session.endswith("futures") else "Spot","session":session,"quote_asset":None,"signals":[],"generated_at":None,"timeframes":[],"strategies":[],"started_at":None}
+            V2_SCAN_SESSIONS[session]={"running":False,"done":False,"error":None,"progress":0,"total":0,"mode":"Futures" if session.endswith("futures") else "Spot","session":session,"quote_asset":None,"signals":[],"generated_at":None,"timeframes":[],"strategies":[],"started_at":None,"stage":"idle","ticker_candidates":0,"candle_coverage_pairs":0,"candle_ready_pairs":0,"candle_readiness":{},"warmup_elapsed_seconds":0}
         return V2_SCAN_SESSIONS[session]
 @app.get("/api/v2/universe")
 def v2_universe(mode: str = "Spot", quote_asset: str = "USDT"):
@@ -337,26 +337,28 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
             raise HTTPException(409,f"Another market scan is active ({V2_ACTIVE_SESSION}). Wait for it to finish.")
         if state["running"]:
             raise HTTPException(409,f"{session} scan is already running")
-        state.update(running=True,done=False,error=None,progress=0,total=0,mode=mode,session=session,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,selected_symbols=selected_symbols,started_at=now_ms,last_progress_at=now_ms,scan_token=scan_token,finished_at=None,stop_requested=False)
+        state.update(running=True,done=False,error=None,progress=0,total=0,mode=mode,session=session,quote_asset=quote,signals=[],generated_at=None,timeframes=tfs,strategies=strategies,selected_symbols=selected_symbols,started_at=now_ms,last_progress_at=now_ms,scan_token=scan_token,finished_at=None,stop_requested=False,stage="starting",ticker_candidates=0,candle_coverage_pairs=0,candle_ready_pairs=0,candle_readiness={},warmup_elapsed_seconds=0)
         V2_CANCEL_EVENTS[session]=threading.Event()
         cancel_event=V2_CANCEL_EVENTS[session]
         V2_ACTIVE_SESSION=session
     progress_last={"done":0,"at":0.0}
-    def progress(done,total,rows):
+    def progress(done,total,rows,stage=None,diagnostics=None):
         now=time.monotonic()
-        if done<total and done-progress_last["done"]<10 and now-progress_last["at"]<1.5: return
+        if stage is None and done<total and done-progress_last["done"]<10 and now-progress_last["at"]<1.5: return
         progress_last.update(done=done,at=now)
         top=sorted((x for x in rows if not x.get("error")),key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)[:1200]
         with V2_SCAN_LOCK:
             if state.get("scan_token")==scan_token and state.get("running"):
                 state.update(progress=done,total=total,signals=top,last_progress_at=int(time.time()*1000))
+                if stage is not None: state["stage"]=stage
+                if diagnostics: state.update({k:v for k,v in diagnostics.items() if k in ("ticker_candidates","candle_coverage_pairs","candle_ready_pairs","candle_readiness","warmup_elapsed_seconds")})
     def worker():
         global V2_ACTIVE_SESSION
         try:
             result=intraday_engine.run_scan(mode,quote,tfs,strategies,capital,risk_pct,leverage,min_score,progress,cancel_check=cancel_event.is_set,selected_symbols=selected_symbols)
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token:
-                    state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],error=result.get("error"),generated_at=result["generated_at"],last_progress_at=int(time.time()*1000))
+                    state.update(signals=result["signals"][:2500],total=result["total_pairs"],progress=result["processed"],error=result.get("error"),generated_at=result["generated_at"],last_progress_at=int(time.time()*1000),stage="completed",ticker_candidates=result.get("ticker_candidates",0),candle_coverage_pairs=result.get("candle_coverage_pairs",0),candle_ready_pairs=result.get("candle_ready_pairs",0),candle_readiness=result.get("candle_readiness",{}),warmup_elapsed_seconds=result.get("warmup_elapsed_seconds",0))
         except Exception as e:
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token: state["error"]=str(e)
@@ -364,7 +366,7 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
             with V2_SCAN_LOCK:
                 if state.get("scan_token")==scan_token:
                     stopped=cancel_event.is_set()
-                    state.update(running=False,done=True,finished_at=int(time.time()*1000),stop_requested=stopped)
+                    state.update(running=False,done=True,finished_at=int(time.time()*1000),stop_requested=stopped,stage="stopped" if stopped else "completed")
                     if stopped: state["error"]="Stopped by user. Partial results are preserved."
                     if V2_ACTIVE_SESSION==session: V2_ACTIVE_SESSION=None
                     V2_CANCEL_EVENTS.pop(session,None)
