@@ -1343,8 +1343,9 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 readiness[tf]["max_rows"] = max(readiness[tf]["max_rows"], len(rows))
             if fresh:
                 readiness[tf]["fresh"] += 1
-            # scan_pair requires at least 50 rows; use that exact threshold.
-            if rows is not None and len(rows) >= 50 and fresh:
+            # candles() drops the active row for confirmed signals, so the WS cache
+            # needs one extra raw row beyond the selected strategy's completed-bar minimum.
+            if minimum_rows is not None and rows is not None and len(rows) >= minimum_rows + 1 and fresh:
                 readiness[tf]["ready"] += 1
                 symbol_ready = True
         if symbol_ready:
