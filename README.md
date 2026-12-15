@@ -122,3 +122,10 @@ Without VAPID configuration, the in-app alert inbox and foreground notifications
 - Microstructure is sampled once per symbol per scan. Its delta contribution is ignored unless at least 20 trades and at least half of the requested 15-minute observation window are present. The microstructure API reports observed trade coverage and buffer-capacity caveats.
 - USD-M Futures continues to include funding, open-interest change, mark/index basis and public liquidation context. Historical funding cashflows are now included in the approximate Futures backtest; maintenance-margin tiers and liquidation prices remain unavailable and are not estimated.
 - Futures isolated-margin and leverage values remain hypothetical sizing assumptions only. No Binance account settings, private endpoints, or order functions are used.
+
+## Binance REST idle behavior
+- Opening the dashboard, switching between Spot/Futures workspaces, and changing the quote filter do **not** request Binance exchange metadata.
+- The pair-selection list is loaded only when the user taps **Load active pairs**. This is an explicit public REST metadata request, not a market scan.
+- Pressing **Scan ALL active Binance pairs** explicitly starts a scan and may use public REST fallback for missing/stale candles. Live ticker and candle feeds remain public WebSocket connections.
+- The cloud monitor remains disabled. Health/status endpoints read local in-process state and do not call Binance.
+- Render's default outbound IP ranges are shared by services in the same region. Application-side rate limiting cannot control traffic from other Render customers sharing that egress range.
