@@ -124,7 +124,9 @@ def _persist_rest_block():
                 except (OSError, ValueError, TypeError, json.JSONDecodeError):
                     saved = {}
                 if int(saved.get("blocked_until_ms", 0) or 0) > payload["blocked_until_ms"]:
-                    payload.update(saved)
+                    # Preserve the longest expiry without overwriting the current
+                    # restriction status or its unverified-recovery flag.
+                    payload["blocked_until_ms"] = int(saved["blocked_until_ms"])
                 for key in ("scheduler_next_request_at_ms", "scheduler_rate_limit_until_ms"):
                     payload[key] = max(int(payload.get(key, 0) or 0),
                                        int(saved.get(key, 0) or 0))
