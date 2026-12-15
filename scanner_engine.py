@@ -68,15 +68,25 @@ def _load_rest_block():
     global REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT, REST_RECOVERY_VERIFIED
     now_ms = int(time.time() * 1000)
     saved = {}
+    state_unreadable = False
     try:
         if REST_STATE_PATH.exists():
             candidate = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
             if isinstance(candidate, dict):
                 saved = candidate
+            else:
+                state_unreadable = True
+    except FileNotFoundError:
+        pass
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        # Corrupt state must not crash startup; the recovery guard remains fail-closed
-        # whenever an operator-supplied expiry indicates a prior restriction.
-        saved = {}
+        state_unreadable = True
+    if state_unreadable:
+        # A damaged state file is not permission to resume REST automatically.
+        saved = {
+            "blocked_until_ms": now_ms, "status": 418,
+            "reason": "REST circuit state is unreadable; manual recovery probe required",
+            "blocked_at_ms": now_ms, "recovery_verified": False,
+        }
     saved_until = int(saved.get("blocked_until_ms", 0) or 0)
     env_ms = 0
     try:
