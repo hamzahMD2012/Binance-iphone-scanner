@@ -166,7 +166,8 @@ def rest_health():
                 "last_endpoint": REST_LAST_ENDPOINT, "last_status": REST_LAST_STATUS,
                 "last_request_at": REST_LAST_REQUEST_AT,
                 "recovery_verified": bool(REST_RECOVERY_VERIFIED),
-                "scan_available": True,
+                "recovery_required": bool(REST_BLOCKED_AT is not None and not REST_RECOVERY_VERIFIED),
+                "rest_available": (now >= until) and (REST_BLOCKED_AT is None or bool(REST_RECOVERY_VERIFIED)),
                 "policy": "All Binance REST requests pause after HTTP 403/418/429; cached data and WebSocket feeds remain available.",
                 "request_weight_budget_per_minute": TARGET_WEIGHT_PER_MINUTE,
                 "coordination_scope": "Processes sharing this Render instance filesystem; not separate Render services or hosts"}
@@ -422,7 +423,7 @@ def _request_weight(url: str, params: dict | None = None) -> int:
 def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: float = 0):
     global NEXT_REQUEST_AT, RATE_LIMIT_UNTIL, LAST_WEIGHT_HEADERS
     global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON
-    global REST_BLOCKED_AT, REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
+    global REST_BLOCKED_AT, REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT, REST_RECOVERY_VERIFIED
     key = (url, repr(sorted((params or {}).items())))
     now = time.monotonic()
     if cache_ttl > 0:
@@ -503,6 +504,7 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
                             REST_LAST_ENDPOINT = endpoint
                             REST_LAST_STATUS = response.status_code
                             REST_LAST_REQUEST_AT = int(time.time() * 1000)
+                            REST_RECOVERY_VERIFIED = False
                             _persist_rest_block()
                         with REQUEST_LOCK:
                             RATE_LIMIT_UNTIL = max(RATE_LIMIT_UNTIL, time.monotonic() + wait_seconds)
