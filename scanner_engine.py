@@ -471,60 +471,58 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
     return data
 
 def universe(mode: str, quote: str):
+    """Discover currently active symbols from the public ticker WebSocket cache only."""
     mode, quote = mode.title(), quote.upper()
     if mode not in ("Spot", "Futures") or (quote not in QUOTES and quote != "ALL"):
         raise ValueError("Choose Spot or Isolated Perpetual Futures and USDT, USDC, or USD.")
-    key = (mode, quote); now = time.time()
-    with CACHE_LOCK:
-        hit = CACHE.get(key)
-        if hit and now-hit[0] < 21600: return list(hit[1])
-    if quote == "ALL":
-        assets = ("USDT","USDC","USD") if mode == "Spot" else ("USDT","USDC")
-        pairs = sorted(set(sym for asset in assets for sym in universe(mode,asset)))
-    elif mode == "Spot":
-        data = get_json(SPOT + "/api/v3/exchangeInfo", cache_ttl=21600)
-        pairs = [x["symbol"] for x in data.get("symbols", [])
-                 if x.get("status") == "TRADING" and x.get("quoteAsset") == quote
-                 and x.get("isSpotTradingAllowed", True)
-                 and not any(x.get("baseAsset","").endswith(s) for s in ("UP","DOWN","BULL","BEAR"))]
-    else:
-        data = get_json(FUT + "/fapi/v1/exchangeInfo", cache_ttl=21600)
-        pairs = [x["symbol"] for x in data.get("symbols", [])
-                 if x.get("status") == "TRADING" and x.get("contractType") == "PERPETUAL"
-                 and x.get("quoteAsset") == quote]
-    pairs.sort()
-    with CACHE_LOCK: CACHE[key] = (now, pairs)
-    return pairs
+    import market_streams
+    import candle_streams
+    feed = market_streams.snapshot(mode)
+    now_ms = int(time.time() * 1000)
+    if not feed.get("connected") or not feed.get("updated_at") or now_ms - int(feed["updated_at"]) > 15000:
+        raise RuntimeError(f"{mode} public ticker WebSocket is disconnected or stale; Binance REST is not used as a fallback.")
+    symbols, _priorities = candle_streams.symbols_from_live_feed(feed, mode=mode)
+    if quote != "ALL":
+        symbols = [symbol for symbol in symbols if symbol.endswith(quote)]
+    return symbols
+
 
 def snapshot(mode: str):
-    base = FUT if mode == "Futures" else SPOT
-    path = "/fapi/v1" if mode == "Futures" else "/api/v3"
-    tick = get_json(base + path + "/ticker/24hr", cache_ttl=60)
-    book = get_json(base + path + "/ticker/bookTicker", cache_ttl=60)
-    ticks = {x["symbol"]: x for x in tick}
-    books = {x["symbol"]: x for x in book}
-    premiums = {}
-    if mode == "Futures":
+    """Normalize public WebSocket caches; never query REST ticker/book endpoints."""
+    import market_streams
+    feed = market_streams.snapshot(mode)
+    now_ms = int(time.time() * 1000)
+    if not feed.get("connected") or not feed.get("updated_at") or now_ms - int(feed["updated_at"]) > 15000:
+        raise RuntimeError(f"{mode} public ticker WebSocket is disconnected or stale; Binance REST is not used as a fallback.")
+    ticks = {}
+    for item in feed.get("prices", []):
+        symbol = str(item.get("symbol") or "").upper()
         try:
-            premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex", cache_ttl=60)}
-        except BinanceRestBlocked:
-            raise
-        except Exception:
-            pass
+            price = float(item.get("price") or 0)
+            opened = float(item.get("open_price") or 0)
+            volume = float(item.get("quote_volume_24h") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not symbol or price <= 0:
+            continue
+        change = ((price / opened) - 1.0) * 100.0 if opened > 0 else 0.0
+        ticks[symbol] = {
+            "symbol": symbol, "lastPrice": price, "priceChangePercent": change,
+            "quoteVolume": volume, "received_at": item.get("received_at"),
+        }
+    books = dict(feed.get("books") or {})
+    premiums = dict(feed.get("premiums") or {})
     return ticks, books, premiums
 
-def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_rest: bool = True, include_forming: bool = False):
+
+def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_rest: bool = False, include_forming: bool = False):
     # Use WS candles only while this symbol/timeframe is demonstrably fresh.
     # Otherwise use the shared, rate-limited REST cache/fallback; never score stale WS data.
     import candle_streams
     raw = candle_streams.get_rows(mode, symbol, tf)
     fresh = candle_streams.is_fresh(mode, symbol, tf)
-    if allow_rest and (not raw or len(raw) < 55 or not fresh):
-        base, path = (FUT, "/fapi/v1/klines") if mode == "Futures" else (SPOT, "/api/v3/klines")
-        fallback = get_json(base + path, {"symbol": symbol, "interval": tf, "limit": 100}, cache_ttl=60 if tf=="1m" else 120)
-        if fallback:
-            candle_streams.seed(mode, symbol, tf, fallback)
-            raw = candle_streams.get_rows(mode, symbol, tf) or fallback
+    if allow_rest:
+        raise RuntimeError("Binance REST candle fallback is disabled; wait for WebSocket candle coverage.")
     if not raw or len(raw) < 55 or (not allow_rest and not fresh): return None
     cols = ["time","open","high","low","close","volume","close_time","quote_volume","trades","taker_base","taker_quote","ignore"]
     f = pd.DataFrame(raw, columns=cols)
@@ -965,7 +963,7 @@ def entry_trigger(f: pd.DataFrame, side: str, strategy: str):
 
 
 def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strategies: list[str],
-              tick: dict, book: dict, premium: dict, capital: float, risk_pct: float, leverage: int, min_score: int, oi_change: float | None = None, allow_rest: bool = True, include_forming: bool = False):
+              tick: dict, book: dict, premium: dict, capital: float, risk_pct: float, leverage: int, min_score: int, oi_change: float | None = None, allow_rest: bool = False, include_forming: bool = False):
     # Always calculate the requested frame and the 1h/4h change fields.
     needed=list(dict.fromkeys(timeframes+["1h","4h"]))
     frames={}
@@ -1132,10 +1130,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
 def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str], capital: float,
              risk_pct: float, leverage: int, min_score: int, progress=None, cancel_check=None,
              selected_symbols: list[str] | None = None):
-    # Refuse immediately during a Binance restriction; do not discover symbols or schedule workers.
-    health=rest_health()
-    if health["blocked"]:
-        raise BinanceRestBlocked(f"Binance REST blocked (HTTP {health['status']}); {health['retry_in_seconds']}s remain. WebSocket feeds may continue.")
+    # All scan inputs are public WebSocket caches; REST ban state does not gate this path.
     pairs=universe(mode,quote)
     universe_count=len(pairs)
     if selected_symbols is not None:
@@ -1162,7 +1157,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                     ticks[sym]["lastPrice"]=item["price"]
     except Exception:
         pass
-    candidates=[s for s in pairs if s in ticks and s in books]
+    candidates=[s for s in pairs if s in ticks]
     with LIVE_CONTEXT_LOCK:
         LIVE_CONTEXT[mode] = {"quote":quote,"timeframes":list(timeframes),"strategies":list(strategies),"capital":capital,"risk_pct":risk_pct,"leverage":leverage,"min_score":min_score,"ticks":{s:dict(ticks[s]) for s in candidates},"books":{s:dict(books[s]) for s in candidates},"premiums":{s:dict(premiums.get(s,{}) or {}) for s in candidates},"oi_changes":{},"symbols":list(candidates)}
     # Rank candle subscriptions by 24h quote volume. Scan scoring below is limited to
@@ -1184,41 +1179,12 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
             LIVE_CONTEXT[mode]["ticks"]={s:dict(ticks[s]) for s in candidates}
             LIVE_CONTEXT[mode]["books"]={s:dict(books[s]) for s in candidates}
             LIVE_CONTEXT[mode]["premiums"]={s:dict(premiums.get(s,{}) or {}) for s in candidates}
-    # A tiny, rate-limited cold-start bootstrap keeps the scanner usable
-    # without downloading candles for the entire subscribed universe. At most
-    # 8 symbols x selected timeframes are seeded; the shared weighted scheduler
-    # remains the final limiter. All other symbols wait for their WS buffers.
-    bootstrap_symbols=set(candidates[:8])
-    results=[]
-    def work(sym):
-        if cancel_check and cancel_check(): return []
-        actual_quote=next((q for q in ("USDT","USDC","USD") if sym.endswith(q)),quote)
-        # Bounded cold-start: seed only the eight highest-liquidity symbols,
-        # and only missing/stale selected timeframes. Never issue per-symbol OI
-        # REST requests. All requests pass through the shared weighted scheduler.
-        import candle_streams
-        if sym in bootstrap_symbols:
-            base,path=(FUT,"/fapi/v1/klines") if mode=="Futures" else (SPOT,"/api/v3/klines")
-            for tf in stream_timeframes:
-                if cancel_check and cancel_check(): return []
-                if tf not in TIMEFRAMES: continue
-                cached=candle_streams.get_rows(mode,sym,tf)
-                if cached and len(cached)>=55 and candle_streams.is_fresh(mode,sym,tf):
-                    continue
-                try:
-                    history=get_json(base+path,{"symbol":sym,"interval":tf,"limit":100},cache_ttl=21600)
-                    if history and len(history)>=55:
-                        candle_streams.seed(mode,sym,tf,history)
-                        candle_streams.mark_seeded(mode,sym,tf)
-                except BinanceRestBlocked:
-                    raise
-                except Exception:
-                    continue
+        # No per-symbol REST candle or open-interest requests are made.
         oi_change=None; oi_value=None
         with LIVE_CONTEXT_LOCK:
             if mode in LIVE_CONTEXT: LIVE_CONTEXT[mode]["oi_changes"][sym]=oi_change
         # Normal scans are WebSocket-first: symbols/timeframes without fresh subscribed candles are skipped rather than triggering per-symbol REST klines.
-        rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score,oi_change,allow_rest=False)
+        rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books.get(sym,{}),premiums.get(sym,{}),capital,risk_pct,leverage,min_score,oi_change,allow_rest=False)
         return rows
     # Bounded rolling work queue + shared throttle. Do not enqueue the entire
     # exchange universe: keep at most one small batch in memory, stop scheduling
@@ -1277,8 +1243,9 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
             "generated_at":int(time.time()*1000)}
 
 def live_prices(mode: str):
-    base,path=(FUT,"/fapi/v1/ticker/price") if mode=="Futures" else (SPOT,"/api/v3/ticker/price")
-    return get_json(base+path)
+    import market_streams
+    feed = market_streams.snapshot(mode)
+    return [{"symbol": x.get("symbol"), "price": x.get("price")} for x in feed.get("prices", [])]
 
 
 def live_recalculate(mode: str, max_symbols: int = 60):
