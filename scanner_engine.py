@@ -1253,6 +1253,47 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     ticks, books, premiums = snapshot(mode)
     candidates = [symbol for symbol in pairs if symbol in ticks]
     ticker_candidate_count = len(candidates)
+    # Immediate first-pass ranking from the already-running public ticker/book/
+    # premium WebSocket caches. This is explicitly a momentum watchlist, not a
+    # candle-confirmed strategy signal or a trade recommendation.
+    def _momentum_candidates(symbols):
+        ranked = []
+        for symbol in symbols:
+            tick = ticks.get(symbol, {}) or {}
+            book = books.get(symbol, {}) or {}
+            premium = premiums.get(symbol, {}) or {}
+            try:
+                price = float(tick.get("lastPrice") or 0)
+                change = float(tick.get("priceChangePercent") or 0)
+                volume = float(tick.get("quoteVolume") or 0)
+                bid = float(book.get("bidPrice") or 0)
+                ask = float(book.get("askPrice") or 0)
+            except (TypeError, ValueError):
+                continue
+            if price <= 0:
+                continue
+            spread = ((ask - bid) / ((ask + bid) / 2) * 10000) if bid > 0 and ask >= bid else None
+            # Transparent heuristic components; unavailable spread is omitted
+            # and the score is normalized over only the available components.
+            move_score = min(40.0, abs(change) / 10.0 * 40.0)
+            volume_score = min(35.0, max(0.0, np.log10(max(volume, 1.0) / 100000.0)) / np.log10(500.0) * 35.0)
+            components = {"24h_move": round(move_score, 1), "24h_quote_volume": round(volume_score, 1)}
+            weights = {"24h_move": 0.55, "24h_quote_volume": 0.45}
+            if spread is not None:
+                components["spread_quality"] = round(max(0.0, 25.0 * (1.0 - min(spread, 50.0) / 50.0)), 1)
+                weights = {"24h_move": 0.40, "24h_quote_volume": 0.35, "spread_quality": 0.25}
+            score = sum(components[k] / (40.0 if k == "24h_move" else 35.0 if k == "24h_quote_volume" else 25.0) * 100 * w for k, w in weights.items()) / sum(weights.values())
+            ranked.append({
+                "symbol": symbol, "price": price, "change_24h_pct": change,
+                "quote_volume_24h": volume, "spread_bps": round(spread, 2) if spread is not None else None,
+                "side_bias": ("BULLISH" if change > 0 else "BEARISH" if change < 0 else "NEUTRAL"),
+                "momentum_score": round(score, 1), "components": components,
+                "funding_pct": (float(premium.get("lastFundingRate")) * 100) if premium.get("lastFundingRate") is not None else None,
+                "mark_price": float(premium.get("markPrice")) if premium.get("markPrice") is not None else None,
+                "observed_at": tick.get("received_at"), "classification": "MOMENTUM WATCHLIST · NOT CANDLE CONFIRMED",
+            })
+        return sorted(ranked, key=lambda x: (x["momentum_score"], x["quote_volume_24h"]), reverse=True)[:50]
+    momentum_candidates = _momentum_candidates(candidates)
     stream_timeframes = list(dict.fromkeys(list(timeframes) + ["1h", "4h"]))
     import candle_streams
     priorities = {symbol: float(ticks[symbol].get("quoteVolume", 0) or 0) for symbol in candidates}
@@ -1293,7 +1334,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         progress(0, len(candidates), [], "scanning" if candidates else "completed", {
             "ticker_candidates": ticker_candidate_count,
             "candle_coverage_pairs": len(covered), "candle_ready_pairs": len(candidates),
-            "candle_readiness": readiness, "warmup_elapsed_seconds": 0,
+            "candle_readiness": readiness, "warmup_elapsed_seconds": 0, "momentum_candidates": momentum_candidates,
         })
 
     with LIVE_CONTEXT_LOCK:
@@ -1363,7 +1404,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
 
     results.sort(key=lambda row: (row.get("qualified", False), row.get("score", 0), row.get("quote_volume_24h", 0)), reverse=True)
     return {
-        "mode": mode, "quote_asset": quote, "total_pairs": len(candidates),
+        "mode": mode, "quote_asset": quote, "total_pairs": len(candidates), "momentum_candidates": momentum_candidates,
         "universe_pairs": universe_count, "selected_pairs": len(candidates),
         "requested_pairs": len(pairs), "ticker_candidates": ticker_candidate_count,
         "candle_coverage_pairs": len(covered), "candle_ready_pairs": len(candidates),
