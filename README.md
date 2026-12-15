@@ -12,13 +12,13 @@ A responsive Progressive Web App backed by FastAPI. It is designed to be opened 
 
 ## Features in this build
 - Mobile-first PWA shell and desktop-responsive dashboard.
-- Dynamic full-universe scans of all active Binance Spot pairs (USDT, USDC, USD) or USD-M perpetual Futures pairs (USDT, USDC). All pairs are selected by default; searchable pair pickers in both Full-market and Bullseye scans allow optional individual/multiple-pair selection or clearing/restoring the full universe.
+- Live market discovery from public Binance ticker WebSockets (Spot USDT/USDC/USD; USD-M Futures USDT/USDC). Scanning is limited to the highest-volume candle-stream coverage set and only symbols with fresh 55-candle history; the app does not claim to score every listed pair.
 - Dedicated Spot and Isolated Futures scanner workspaces with independent quote universes, pair selections, timeframes, strategies, risk settings and scan sessions. Spot is long-only BUY with bearish SELL/exit alerts; USDⓈ-M perpetual Futures supports LONG/SHORT and a 1–50x isolated-margin sizing assumption. Supported candle intervals: 1m, 3m, 5m, 15m, 30m, 1h, 2h, 4h, 1D and 1W; 1-second mode is live-price refresh only, not native candles.
-- Selectable/deselectable Spot and Futures playbooks, 0–100 opportunity scores, entry/stop/take-profit levels, volume, spread, 1h/4h/24h changes, Futures funding/open interest/mark-index basis, position sizing and calculators.
+- Selectable Spot and Futures playbooks, 0–100 opportunity scores, entry/stop/take-profit levels, volume, available spread, 1h/4h/24h changes, Futures funding/mark-index basis, position sizing and calculators. Open-interest history is unavailable in the REST-free live scanner and OI-dependent playbooks are not independently confirmed.
 - Browser notification permission and qualified-signal notifications while the app is open.
 - Legacy cloud alert monitor is separate from the new all-market scanner and is disabled in the current full-market build to avoid scanning a fixed coin list.
-- 90/180/365-day backtest runner using the bundled historical script; results table appears after it finishes.
-- Backtesting uses a two-phase workflow: first prepare/update a local cache of public 1-minute OHLCV candles and USD-M funding history through the shared conservative REST scheduler; then run all strategy calculations offline from the prepared in-memory/local datasets, with no Binance requests during the computation phase. Reuses cached history and fetches only missing recent tail data where possible. Large tests require persistent disk to retain the cache between runs.
+- Historical backtesting is disabled in this REST-free deployment branch. It must be reimplemented with a separately reviewed bulk historical data source before being enabled again.
+- Live scanner, symbol discovery, price snapshots and candle scoring use public WebSocket data only. Legacy REST symbol discovery, per-symbol scanning, connectivity tests and historical downloading are disabled. The token-protected recovery endpoint can send exactly one low-weight Spot server-time request only after an operator explicitly requests it.
 
 ## Run on Windows
 1. Install Python 3.11 or newer.
