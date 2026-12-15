@@ -1251,6 +1251,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
 
     ticks, books, premiums = snapshot(mode)
     candidates = [symbol for symbol in pairs if symbol in ticks]
+    ticker_candidate_count = len(candidates)
     stream_timeframes = list(dict.fromkeys(list(timeframes) + ["1h", "4h"]))
     import candle_streams
     priorities = {symbol: float(ticks[symbol].get("quoteVolume", 0) or 0) for symbol in candidates}
@@ -1280,7 +1281,6 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 symbol_ready = True
         if symbol_ready:
             ready.append(symbol)
-    ticker_candidate_count = len(candidates)
     candidates = ready
     candidates.sort(key=lambda symbol: float(ticks[symbol].get("quoteVolume", 0) or 0), reverse=True)
     candle_health = candle_streams.health(mode)
