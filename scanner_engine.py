@@ -1,6 +1,6 @@
 """Intraday all-market scanner. Public Binance market data only; never submits orders."""
 from __future__ import annotations
-import threading, time, re, os
+import threading, time, re, os, inspect
 from email.utils import parsedate_to_datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
@@ -38,6 +38,9 @@ REST_BLOCKED_AT = None
 REST_LAST_ENDPOINT = None
 REST_LAST_STATUS = None
 REST_LAST_REQUEST_AT = None
+REST_LAST_CALLER = None
+REST_TOTAL_REQUESTS = 0
+REST_RECENT_REQUESTS = []
 REST_CIRCUIT_LOCK = threading.Lock()
 
 # Preserve a known Binance ban across Render restarts/deploys. Set this only
@@ -63,7 +66,8 @@ def rest_health():
                 "retry_in_seconds": max(0, int(until - now)), "status": REST_BLOCK_STATUS,
                 "reason": REST_BLOCK_REASON, "blocked_at": REST_BLOCKED_AT,
                 "last_endpoint": REST_LAST_ENDPOINT, "last_status": REST_LAST_STATUS,
-                "last_request_at": REST_LAST_REQUEST_AT,
+                "last_request_at": REST_LAST_REQUEST_AT, "last_caller": REST_LAST_CALLER,
+                "total_requests": REST_TOTAL_REQUESTS, "recent_requests": list(REST_RECENT_REQUESTS[-20:]),
                 "policy": "All Binance REST requests pause after HTTP 403/418/429; cached data and WebSocket feeds remain available."}
 
 def _assert_rest_available():
@@ -99,6 +103,7 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
     global NEXT_REQUEST_AT, RATE_LIMIT_UNTIL, LAST_WEIGHT_HEADERS
     global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON
     global REST_BLOCKED_AT, REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
+    global REST_LAST_CALLER, REST_TOTAL_REQUESTS, REST_RECENT_REQUESTS
     key=(url,repr(sorted((params or {}).items())))
     now=time.monotonic()
     if cache_ttl>0:
@@ -123,11 +128,23 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
     # Recheck immediately before sending: another worker may have tripped the
     # breaker while this request was waiting in the weighted queue.
     _assert_rest_available()
+    # Record the exact in-process caller immediately before an outbound REST request.
+    # This is diagnostic only; it does not make any request by itself.
+    caller = next((frame.function for frame in inspect.stack()[1:] if frame.filename != __file__), "unknown")
+    endpoint=url.split("?",1)[0]
+    request_at=int(time.time()*1000)
+    with REST_CIRCUIT_LOCK:
+        REST_TOTAL_REQUESTS += 1
+        REST_LAST_CALLER = caller
+        REST_LAST_ENDPOINT = endpoint
+        REST_LAST_REQUEST_AT = request_at
+        REST_RECENT_REQUESTS.append({"at":request_at,"endpoint":endpoint,"caller":caller,"weight":weight})
+        if len(REST_RECENT_REQUESTS)>100:
+            del REST_RECENT_REQUESTS[:-100]
     try:
         r=SESSION.get(url,params=params,timeout=timeout)
     except requests.RequestException:
         raise
-    endpoint=url.split("?",1)[0]
     with REQUEST_LOCK:
         LAST_WEIGHT_HEADERS={k:v for k,v in r.headers.items() if k.lower().startswith("x-mbx-used-weight")}
         for hk,hv in LAST_WEIGHT_HEADERS.items():
