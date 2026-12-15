@@ -1,7 +1,7 @@
 name: Validate scanner
 on:
   push:
-    branches: [main, fix/scanner-status-recovery-and-docs, fix/iphone-responsive-layout, fix/singapore-rest-free-integration]
+    branches: [main, fix/scanner-status-recovery-and-docs, fix/iphone-responsive-layout, fix/singapore-rest-free-integration, fix/futures-ws-scan-warmup-diagnostics]
   pull_request:
   workflow_dispatch:
 jobs:
