@@ -1259,56 +1259,41 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     covered = set(candle_streams.subscribe_universe(mode, candidates, stream_timeframes, priorities) or []).intersection(candidates)
     candidates = [symbol for symbol in candidates if symbol in covered]
 
-    # Wait for real-time WebSocket buffers; never seed history through REST.
+    # Live Scan is deliberately independent of the historical-data collector.
+    # It reads only already-arrived public WebSocket candles and never waits for
+    # history downloads or a candle warm-up timer. Backtest owns historical data.
     requested_tfs = [tf for tf in timeframes if tf != "1s"]
     if not requested_tfs:
         raise ValueError("Select at least one candle timeframe; 1-second mode is price refresh only.")
 
-    def measure_readiness():
-        snapshot = {tf: {"ready": 0, "with_rows": 0, "fresh": 0, "max_rows": 0} for tf in requested_tfs}
-        ready_symbols = []
-        for symbol in candidates:
-            symbol_ready = False
-            for tf in requested_tfs:
-                rows = candle_streams.get_rows(mode, symbol, tf)
-                fresh = candle_streams.is_fresh(mode, symbol, tf)
-                if rows is not None:
-                    snapshot[tf]["with_rows"] += 1
-                    snapshot[tf]["max_rows"] = max(snapshot[tf]["max_rows"], len(rows))
-                if fresh: snapshot[tf]["fresh"] += 1
-                if rows is not None and len(rows) >= 55 and fresh:
-                    snapshot[tf]["ready"] += 1
-                    symbol_ready = True
-            if symbol_ready: ready_symbols.append(symbol)
-        return snapshot, ready_symbols
-
-    warmup_started = time.monotonic()
-    warmup_deadline = warmup_started + max(0.0, float(warmup_timeout_seconds))
-    readiness, ready = measure_readiness()
-    while not ready and candidates and time.monotonic() < warmup_deadline:
-        if cancel_check and cancel_check(): break
-        remaining = max(0.0, warmup_deadline - time.monotonic())
-        if progress:
-            progress(0, len(candidates), [], "warming", {
-                "ticker_candidates": ticker_candidate_count,
-                "candle_coverage_pairs": len(covered), "candle_ready_pairs": 0,
-                "candle_readiness": readiness,
-                "warmup_elapsed_seconds": int(time.monotonic() - warmup_started),
-                "warmup_timeout_seconds": int(max(0.0, float(warmup_timeout_seconds))),
-            })
-        time.sleep(min(max(0.25, float(warmup_poll_seconds)), remaining))
-        readiness, ready = measure_readiness()
+    readiness = {tf: {"ready": 0, "with_rows": 0, "fresh": 0, "max_rows": 0} for tf in requested_tfs}
+    ready = []
+    for symbol in candidates:
+        symbol_ready = False
+        for tf in requested_tfs:
+            rows = candle_streams.get_rows(mode, symbol, tf)
+            fresh = candle_streams.is_fresh(mode, symbol, tf)
+            if rows is not None:
+                readiness[tf]["with_rows"] += 1
+                readiness[tf]["max_rows"] = max(readiness[tf]["max_rows"], len(rows))
+            if fresh:
+                readiness[tf]["fresh"] += 1
+            # scan_pair requires at least 50 rows; use that exact threshold.
+            if rows is not None and len(rows) >= 50 and fresh:
+                readiness[tf]["ready"] += 1
+                symbol_ready = True
+        if symbol_ready:
+            ready.append(symbol)
 
     candidates = ready
     candidates.sort(key=lambda symbol: float(ticks[symbol].get("quoteVolume", 0) or 0), reverse=True)
     candle_health = candle_streams.health(mode)
-    warmup_elapsed_seconds = int(time.monotonic() - warmup_started)
-    warmup_timed_out = bool(not candidates and not (cancel_check and cancel_check()) and ticker_candidate_count > 0 and len(covered) > 0)
+    warmup_elapsed_seconds = 0
     if progress:
         progress(0, len(candidates), [], "scanning" if candidates else "completed", {
             "ticker_candidates": ticker_candidate_count,
             "candle_coverage_pairs": len(covered), "candle_ready_pairs": len(candidates),
-            "candle_readiness": readiness, "warmup_elapsed_seconds": warmup_elapsed_seconds,
+            "candle_readiness": readiness, "warmup_elapsed_seconds": 0,
         })
 
     with LIVE_CONTEXT_LOCK:
