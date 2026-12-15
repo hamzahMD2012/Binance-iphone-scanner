@@ -40,6 +40,9 @@ class ScanReadinessTests(unittest.TestCase):
         self.assertEqual(result["ticker_candidates"], 2)
         self.assertEqual(result["candle_coverage_pairs"], 0)
         self.assertIn("2 ticker candidates, 0 candle-covered", result["error"])
+        self.assertEqual(len(result["momentum_candidates"]), 2)
+        self.assertTrue(all(x["classification"].startswith("MOMENTUM WATCHLIST") for x in result["momentum_candidates"]))
+        self.assertTrue(all(x["momentum_score"] >= 0 for x in result["momentum_candidates"]))
         scan_pair.assert_not_called()
 
     def test_stale_candles_are_not_scan_ready(self):
