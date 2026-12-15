@@ -165,20 +165,88 @@ def rest_health():
                 "reason": REST_BLOCK_REASON, "blocked_at": REST_BLOCKED_AT,
                 "last_endpoint": REST_LAST_ENDPOINT, "last_status": REST_LAST_STATUS,
                 "last_request_at": REST_LAST_REQUEST_AT,
+                "recovery_verified": bool(REST_RECOVERY_VERIFIED),
+                "scan_available": True,
                 "policy": "All Binance REST requests pause after HTTP 403/418/429; cached data and WebSocket feeds remain available.",
                 "request_weight_budget_per_minute": TARGET_WEIGHT_PER_MINUTE,
                 "coordination_scope": "Processes sharing this Render instance filesystem; not separate Render services or hosts"}
 
 def _assert_rest_available():
     health = rest_health()
+    reason = None
     if health["blocked"]:
+        reason = (f"Binance REST circuit breaker is OPEN (HTTP {health['status']}); "
+                  f"{health['retry_in_seconds']} seconds remain.")
+    else:
+        with REST_CIRCUIT_LOCK:
+            prior_restriction = REST_BLOCKED_AT is not None
+            recovery_verified = bool(REST_RECOVERY_VERIFIED)
+        if prior_restriction and not recovery_verified:
+            reason = ("The ban timer has elapsed, but REST remains fail-closed until an "
+                      "operator-triggered low-weight recovery probe succeeds.")
+    if reason:
         with REQUEST_AUDIT_LOCK:
             REQUEST_METRICS["blocked_before_send"] += 1
+        raise BinanceRestBlocked(reason + " Public WebSocket feeds remain available.")
+
+
+def verify_rest_recovery():
+    """One explicit low-weight Spot server-time probe; never called automatically."""
+    global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON
+    global REST_BLOCKED_AT, REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
+    health = rest_health()
+    if health["blocked"]:
         raise BinanceRestBlocked(
-            f"Binance REST circuit breaker is OPEN (HTTP {health['status']}). "
-            f"All REST requests are paused for {health['retry_in_seconds']} more seconds. "
-            f"WebSocket feeds and cached data may still be available."
+            f"Ban timer has not elapsed; retry in {health['retry_in_seconds']} seconds."
         )
+    with REST_CIRCUIT_LOCK:
+        if REST_BLOCKED_AT is None or REST_RECOVERY_VERIFIED:
+            return {"verified": True, "probe_sent": False, "reason": "No pending recovery probe."}
+    endpoint = SPOT + "/api/v3/time"
+    started = time.monotonic()
+    try:
+        response = SESSION.get(endpoint, timeout=5)
+        elapsed_ms = (time.monotonic() - started) * 1000
+        if response.status_code in (403, 418, 429):
+            retry_after = response.headers.get("Retry-After")
+            try:
+                wait_seconds = max(1, int(float(retry_after))) if retry_after else 900
+            except (TypeError, ValueError):
+                wait_seconds = 900
+            with REST_CIRCUIT_LOCK:
+                REST_BLOCKED_UNTIL = max(REST_BLOCKED_UNTIL, time.time() + wait_seconds)
+                REST_BLOCK_STATUS = response.status_code
+                REST_BLOCK_REASON = "Recovery probe rejected by Binance; REST remains paused."
+                REST_BLOCKED_AT = int(time.time() * 1000)
+                REST_LAST_ENDPOINT = "/api/v3/time"
+                REST_LAST_STATUS = response.status_code
+                REST_LAST_REQUEST_AT = int(time.time() * 1000)
+                REST_RECOVERY_VERIFIED = False
+                _persist_rest_block()
+            _audit_request("/api/v3/time", response.status_code, elapsed_ms,
+                           error="Recovery probe rejected", estimated_weight=1)
+            raise BinanceRestBlocked(
+                f"Binance rejected the single recovery probe with HTTP {response.status_code}; "
+                f"REST paused for at least {wait_seconds} seconds."
+            )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("serverTime"), (int, float)):
+            raise RuntimeError("Recovery probe returned an unexpected server-time payload.")
+        with REST_CIRCUIT_LOCK:
+            REST_RECOVERY_VERIFIED = True
+            REST_LAST_ENDPOINT = "/api/v3/time"
+            REST_LAST_STATUS = 200
+            REST_LAST_REQUEST_AT = int(time.time() * 1000)
+            REST_BLOCK_REASON = "Low-weight Binance server-time recovery probe succeeded."
+            _persist_rest_block()
+        _audit_request("/api/v3/time", 200, elapsed_ms,
+                       request_params=None, estimated_weight=1)
+        return {"verified": True, "probe_sent": True, "endpoint": "/api/v3/time"}
+    except requests.RequestException as exc:
+        _audit_request("/api/v3/time", "NETWORK_ERROR", (time.monotonic() - started) * 1000,
+                       error=exc, estimated_weight=1)
+        raise
 
 def _reserve_global_request_slot(interval_seconds: float) -> int:
     """Reserve the next weighted request slot across processes on this container."""
