@@ -102,5 +102,21 @@ class ScanReadinessTests(unittest.TestCase):
         self.assertIsNotNone(result["error"])
         scan_pair.assert_not_called()
 
+
+    def test_short_lookback_strategy_can_start_before_50_candles(self):
+        self.assertEqual(scanner_engine.strategy_min_bars(["vwap_reclaim"]), 20)
+        self.assertEqual(scanner_engine.strategy_min_bars(["liquidity_fvg"]), 6)
+        self.assertEqual(scanner_engine.strategy_min_bars(["trend_pullback"]), 50)
+
+    def test_short_lookback_strategy_uses_its_completed_bar_requirement(self):
+        rows = {("BTCUSDT", "1m"): [[i] for i in range(21)]}
+        fresh = {("BTCUSDT", "1m"): True}
+        result, scan_pair = self._run(rows=rows, fresh=fresh)
+        self.assertEqual(result["candle_ready_pairs"], 0)  # trend_pullback needs 50 closed bars
+        scan_pair.assert_not_called()
+
+    def test_oi_only_selection_is_not_misrepresented_as_candle_ready(self):
+        self.assertIsNone(scanner_engine.strategy_min_bars(["oi_acceleration", "oi_flush_reversal"]))
+
 if __name__ == "__main__":
     unittest.main()

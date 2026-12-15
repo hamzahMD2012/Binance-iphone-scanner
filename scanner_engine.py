@@ -15,6 +15,25 @@ FUT = "https://fapi.binance.com"
 QUOTES = {"USDT", "USDC", "USD"}
 TIMEFRAMES = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "1d", "1w"}
 STRATEGIES = {"macd_momentum", "money_flow_confirmation", "donchian_breakout", "trend_strength_adx", "trend_pullback", "vwap_reclaim", "breakout_volume", "liquidity_fvg", "fib_retest", "momentum_flow", "vwap_pullback", "breakout_retest", "range_expansion", "failed_breakout", "ema_continuation", "range_reversion", "anchored_vwap", "oi_price_confirmation", "funding_extreme_reversal", "opening_range_breakout", "rsi_reset_continuation", "bollinger_squeeze", "support_rejection", "volume_climax_reversal", "relative_volume_trend", "turtle_soup", "equal_level_sweep", "cvd_divergence", "breaker_block", "mitigation_block", "premium_discount", "absorption_exhaustion", "oi_acceleration", "oi_flush_reversal"}
+
+# Per-playbook candle requirements. Strategies with long rolling windows are not
+# falsely scored from short buffers; independent short-lookback strategies can start sooner.
+STRATEGY_MIN_BARS = {
+ "trend_pullback":50,"vwap_reclaim":20,"breakout_volume":21,"liquidity_fvg":6,
+ "fib_retest":50,"momentum_flow":20,"vwap_pullback":20,"breakout_retest":24,
+ "range_expansion":26,"failed_breakout":25,"ema_continuation":50,"range_reversion":20,
+ "anchored_vwap":50,"oi_price_confirmation":20,"funding_extreme_reversal":20,
+ "opening_range_breakout":20,"rsi_reset_continuation":21,"bollinger_squeeze":50,
+ "support_rejection":21,"volume_climax_reversal":21,"relative_volume_trend":20,
+ "turtle_soup":21,"equal_level_sweep":31,"cvd_divergence":21,"breaker_block":35,
+ "mitigation_block":35,"premium_discount":50,"absorption_exhaustion":21,
+ "macd_momentum":35,"money_flow_confirmation":21,"donchian_breakout":21,"trend_strength_adx":35,
+}
+OI_STRATEGIES={"oi_price_confirmation","oi_acceleration","oi_flush_reversal"}
+def strategy_min_bars(strategies):
+    usable=[k for k in strategies if k in STRATEGIES and k not in OI_STRATEGIES]
+    return min((STRATEGY_MIN_BARS.get(k,50) for k in usable),default=None)
+
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.1"})
 CACHE: dict[tuple[str,str], tuple[float,list[str]]] = {}
@@ -629,7 +648,7 @@ def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_res
     fresh = candle_streams.is_fresh(mode, symbol, tf)
     if allow_rest:
         raise RuntimeError("Binance REST candle fallback is disabled; wait for WebSocket candle coverage.")
-    if not raw or len(raw) < 55 or (not allow_rest and not fresh): return None
+    if not raw or len(raw) < 6 or (not allow_rest and not fresh): return None
     cols = ["time","open","high","low","close","volume","close_time","quote_volume","trades","taker_base","taker_quote","ignore"]
     f = pd.DataFrame(raw, columns=cols)
     for c in ("open","high","low","close","volume","quote_volume","taker_base"):
@@ -639,7 +658,7 @@ def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_res
         f = f.iloc[:-1].reset_index(drop=True)
     else:
         f = f.reset_index(drop=True)
-    if len(f) < 50: return None
+    if len(f) < 6: return None
     c = f.close
     for n in (9,20,50): f[f"ema{n}"] = c.ewm(span=n, adjust=False).mean()
     # Professional technical-analysis context derived from public OHLCV (not order-book/footprint data).
@@ -1097,7 +1116,7 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
     out=[]
     for tf in [x for x in timeframes if x != "1s"]:
         f=frames.get(tf)
-        if f is None or len(f)<50: continue
+        if f is None or len(f)<6: continue
         last=f.iloc[-1]
         # Use executable-side top-of-book as the entry estimate; candle close remains
         # the signal reference. This avoids presenting a stale candle close as a fill.
@@ -1213,7 +1232,10 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
                 "score":score,"components":components,"qualified":qualified,
                 "status":"BUY" if mode=="Spot" and side=="BUY" and qualified else "SELL" if mode=="Spot" and side=="SELL" and qualified else "LONG" if mode=="Futures" and side=="LONG" and qualified else "SHORT" if mode=="Futures" and side=="SHORT" and qualified else "WATCH",
                 "setup_state":setup_state,"setup_triggered":triggered,"trigger_reason":trigger_reason,
-                "best_strategy":best_strategy,"microstructure_adjustment":micro_adjustment,
+                "best_strategy":best_strategy,"triggered_strategies":[k for k in selected if k==best_strategy or (k in components and components[k]>0)],
+                "selected_strategies":list(strategies),"strategy_availability":availability,
+                "indicator_snapshot":{"ema9":float(last.ema9) if pd.notna(last.ema9) else None,"ema20":float(last.ema20) if pd.notna(last.ema20) else None,"ema50":float(last.ema50) if pd.notna(last.ema50) else None,"rsi14":float(last.rsi) if pd.notna(last.rsi) else None,"adx14":float(last.adx) if pd.notna(last.adx) else None,"vwap":float(last.vwap) if pd.notna(last.vwap) else None,"relative_volume":float(last.volx) if pd.notna(last.volx) else None,"macd_hist":float(last.macd_hist) if pd.notna(last.get("macd_hist",np.nan)) else None,"atr_pct":float(last.atr/last.close*100) if last.close else None},
+                "microstructure_adjustment":micro_adjustment,
                 "microstructure":micro if micro.get("status")=="ok" else None,
                 "execution_supported": True,"signal_note":"Bearish Spot SELL/exit signal; it does not open a short position." if mode=="Spot" and side=="SELL" else None,
                 "price":price,"signal_close":signal_close,"entry":entry,"entry_vs_signal_close_pct":((entry/signal_close-1)*100) if signal_close else None,"stop":stop,"target1":tp1,"target2":tp2,
@@ -1307,7 +1329,9 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     if not requested_tfs:
         raise ValueError("Select at least one candle timeframe; 1-second mode is price refresh only.")
 
-    readiness = {tf: {"ready": 0, "with_rows": 0, "fresh": 0, "max_rows": 0} for tf in requested_tfs}
+    minimum_rows = strategy_min_bars(strategies)
+    readiness = {tf: {"ready": 0, "with_rows": 0, "fresh": 0, "max_rows": 0,
+                      "required_rows": minimum_rows, "selected_strategies": list(strategies)} for tf in requested_tfs}
     ready = []
     for symbol in candidates:
         symbol_ready = False
@@ -1319,8 +1343,9 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
                 readiness[tf]["max_rows"] = max(readiness[tf]["max_rows"], len(rows))
             if fresh:
                 readiness[tf]["fresh"] += 1
-            # scan_pair requires at least 50 rows; use that exact threshold.
-            if rows is not None and len(rows) >= 50 and fresh:
+            # candles() drops the active row for confirmed signals, so the WS cache
+            # needs one extra raw row beyond the selected strategy's completed-bar minimum.
+            if minimum_rows is not None and rows is not None and len(rows) >= minimum_rows + 1 and fresh:
                 readiness[tf]["ready"] += 1
                 symbol_ready = True
         if symbol_ready:
@@ -1411,7 +1436,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         "candle_readiness": readiness, "candle_feed": candle_health,
         "discovered_pairs": universe_count, "processed": done, "signals": results,
         "warmup_elapsed_seconds": warmup_elapsed_seconds,
-        "error": ("No live ticker candidates were available from the public WebSocket feed (0 ticker candidates)." if ticker_candidate_count == 0 else f"No candle streams are assigned: {ticker_candidate_count} ticker candidates, 0 candle-covered." if len(covered) == 0 else "No pair currently has 50 fresh live WebSocket candles. Live Scan does not download historical data; use the separate Backtesting historical-data workflow for history." if not candidates and not (cancel_check and cancel_check()) else "Scan stopped before any pair was ready." if cancel_check and cancel_check() and not candidates else None),
+        "error": ("No live ticker candidates were available from the public WebSocket feed (0 ticker candidates)." if ticker_candidate_count == 0 else f"No candle streams are assigned: {ticker_candidate_count} ticker candidates, 0 candle-covered." if len(covered) == 0 else "No pair currently has enough fresh live WebSocket candles for any selected candle strategy. Strategy-specific minimums are shown above; Live Scan never downloads historical data." if not candidates and not (cancel_check and cancel_check()) else "Scan stopped before any pair was ready." if cancel_check and cancel_check() and not candidates else None),
         "generated_at": int(time.time() * 1000),
     }
 
