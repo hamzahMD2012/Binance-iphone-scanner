@@ -33,7 +33,8 @@ OI_STRATEGIES={"oi_price_confirmation","oi_acceleration","oi_flush_reversal"}
 def strategy_min_bars(strategies):
     usable=[k for k in strategies if k in STRATEGIES and k not in OI_STRATEGIES]
     return min((STRATEGY_MIN_BARS.get(k,50) for k in usable),default=None)
-\nSESSION = requests.Session()
+
+SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.1"})
 CACHE: dict[tuple[str,str], tuple[float,list[str]]] = {}
 CACHE_LOCK = threading.Lock()
