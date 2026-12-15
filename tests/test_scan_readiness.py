@@ -78,5 +78,26 @@ class ScanReadinessTests(unittest.TestCase):
         self.assertEqual(result["candle_ready_pairs"], 1)
         self.assertEqual(scan_pair.call_count, 1)
 
+    def test_live_scan_never_waits_for_historical_collection_or_warmup(self):
+        symbols = ["BTCUSDT"]
+        ticks = {"BTCUSDT": {"lastPrice": 100, "quoteVolume": 1_000_000}}
+        with patch("scanner_engine.universe", return_value=symbols), \
+             patch("scanner_engine.snapshot", return_value=(ticks, {}, {})), \
+             patch("scanner_engine.get_json", side_effect=AssertionError("REST must not be called")), \
+             patch("candle_streams.subscribe_universe", return_value=symbols), \
+             patch("candle_streams.get_rows", return_value=None), \
+             patch("candle_streams.is_fresh", return_value=False), \
+             patch("candle_streams.health", return_value={"connected": True}), \
+             patch("scanner_engine.time.sleep", side_effect=AssertionError("Live Scan must not wait")), \
+             patch("scanner_engine.scan_pair") as scan_pair:
+            result = scanner_engine.run_scan(
+                "Spot", "USDT", ["1m"], ["trend_pullback"], 1000, .5, 1, 65,
+                warmup_timeout_seconds=3600
+            )
+        self.assertEqual(result["candle_ready_pairs"], 0)
+        self.assertEqual(result["processed"], 0)
+        self.assertIsNotNone(result["error"])
+        scan_pair.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()
