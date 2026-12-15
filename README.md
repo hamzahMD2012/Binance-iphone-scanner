@@ -38,7 +38,7 @@ For a proper Home Screen PWA, deploy the app to an HTTPS URL first. Open that UR
 ## Cloud deployment (Render)
 1. Create a new Render Web Service from this folder/repository.
 2. Select Docker runtime (the included `Dockerfile` and `render.yaml` are provided).
-3. Attach a persistent disk mounted at `/app/data` (the included Render blueprint requests 5 GB; increase if testing multiple years/pairs).
+3. Attach a persistent disk mounted at `/app/data` (the included Render blueprint requests 5 GB). The REST circuit-breaker state is stored under this mount. Set `BINANCE_REST_RECOVERY_TOKEN` to a long random secret before any operator-triggered recovery probe.
 4. Deploy and open the HTTPS URL in Safari.
 5. Add it to the iPhone Home Screen.
 
@@ -70,9 +70,9 @@ Without VAPID configuration, the in-app alert inbox and foreground notifications
 ## Legacy dynamic all-market API (v1.1; retained for compatibility)
 - Active Spot symbol discovery by USDT, USDC, or USD quote asset; active USDT-M perpetual Futures discovery by USDT.
 - Background all-market scan endpoint with live progress and conservative three-worker concurrency. Manual scans support up to 100 pairs; use Scan All Markets for the full universe.
-- Futures signals include funding rate and current open interest; signals include 1-hour and 4-hour candle changes alongside 24-hour ticker change.
+- Futures signals include funding and mark/index context where fresh WebSocket data is available; open-interest history is not fetched by the REST-free scanner. Signals include 1-hour and 4-hour candle changes alongside 24-hour ticker change.
 - Watchlist refresh interval is selectable from 15, 30, 60 seconds, or 5 minutes. This controls how often the app requests a scan; it does not create native 1-second Binance candles. Standard Binance kline intervals remain 1m and higher in this scanner.
-- Full-market scans take time and are subject to Binance public API rate limits. Do not run all-market scans on a one-second cadence.
+- Full-market scans depend on fresh public WebSocket ticker and candle coverage. Do not restart scans repeatedly while candle buffers are warming.
 - Leverage choices from 1x to 50x are sizing assumptions only. The app remains read-only and never places orders or changes account leverage.
 
 
@@ -90,11 +90,11 @@ Without VAPID configuration, the in-app alert inbox and foreground notifications
 - Spot produces BUY and bearish SELL/exit alerts (Spot SELL is not short selling). Futures produces separate LONG and SHORT opportunities with isolated-margin position-sizing assumptions.
 - Candle timeframe selection: 1m, 5m, 15m, 30m, 1h, 2h, 4h. The 1-second option is a live ticker-price refresh, not a native Binance 1-second kline or second-by-second closed-candle signal.
 - Spot and Futures have separate enable/disable selections for scoring components. Each selected component contributes points to a normalized 0–100 opportunity score; signal cards show total/component points rather than naming the contributing strategy. Scanner capital and risk inputs feed position sizing.
-- Futures fields include current open interest and estimated quote notional, 5-minute open-interest change, funding and next funding time, mark/index price, basis, taker-buy ratio, spread and estimated isolated margin.
-- The 1-second ticker refresh updates visible signal prices only. It does not rescan all candles or recompute every pair's strategy score each second. Full-universe scans run asynchronously with bounded concurrency and Binance public API throttling.
+- Futures fields include funding and next funding time, mark/index price and basis where available, taker-buy ratio, available spread and estimated isolated margin. Open-interest values are unavailable in this REST-free branch.
+- The 1-second ticker refresh updates visible prices and provisional scores from local WebSocket candle buffers; it does not send Binance REST requests. Full scans use a bounded single-worker queue and a limited candle-stream universe.
 - Advanced selectable Futures setups include swing-anchored VWAP retests, opening-range breakout, open-interest expansion with directional price confirmation, and extreme-funding contrarian context, in addition to VWAP reclaim/pullback, breakout/retest, volatility expansion, failed-breakout reversal, EMA continuation, range reversion, liquidity sweep/CHoCH/FVG and Fibonacci confluence.
 - Swing-anchored VWAP is a rolling 50-bar swing-extreme proxy, not a proprietary institutional VWAP feed. Opening-range logic uses the first 30 available bars of the UTC day on the selected candle timeframe; it is a mechanical approximation.
-- Open-interest confirmation uses the public 5-minute open-interest history endpoint and current candle direction. Funding reversal uses an absolute funding threshold of 0.04%; thresholds are initial heuristics and require pair/timeframe-specific validation.
+- Open-interest confirmation is intentionally unavailable until a compliant WebSocket or bulk source is implemented. Funding reversal uses an absolute funding threshold of 0.04%; thresholds are initial heuristics and require pair/timeframe-specific validation.
 - The Craig Percoco-inspired model is an independent mechanical interpretation of publicly described concepts: liquidity sweeps, market-structure shifts, displacement, order-block proxies, fair-value gaps/midpoint retests and liquidity inflection levels, with Fibonacci and higher-timeframe confluence. See [his liquidity-sweep/order-block/FVG walkthrough](https://www.youtube.com/watch?v=TFrBZwSBBnY) and [his scalping/1-minute entry walkthrough](https://www.youtube.com/watch?v=xQFxW0_GI_Q). This does not copy proprietary paid indicators or imply reported performance is reproducible.
 - No strategy is proven profitable by being included. The scoring is an unvalidated ranking heuristic until tested on Binance pairs with realistic fees, spread, slippage, funding and out-of-sample data. Use the backtest and paper trading before risking capital.
 - The leverage selector (1x–50x) affects hypothetical notional/margin sizing only. It does not change Binance isolated/cross settings or submit orders. Liquidation prices are not estimated because maintenance-margin tiers and account state are required.
@@ -115,5 +115,5 @@ Without VAPID configuration, the in-app alert inbox and foreground notifications
 - Failed-breakout scoring is directionally corrected: failed breakdown/reclaim supports bullish setups; failed upside breakout/rejection supports bearish setups.
 - Entry estimates use the ask for BUY/LONG and bid for SELL/SHORT when available. Position sizing reports actual estimated stop-risk after the notional cap, rather than the uncapped risk budget.
 - Microstructure is sampled once per symbol per scan. Its delta contribution is ignored unless at least 20 trades and at least half of the requested 15-minute observation window are present. The microstructure API reports observed trade coverage and buffer-capacity caveats.
-- USD-M Futures continues to include funding, open-interest change, mark/index basis and public liquidation context. Historical funding cashflows are now included in the approximate Futures backtest; maintenance-margin tiers and liquidation prices remain unavailable and are not estimated.
+- USD-M Futures uses funding, mark/index basis and public liquidation context where available. Open-interest history and historical funding backtesting are disabled in this REST-free build; maintenance-margin tiers and liquidation prices are not estimated.
 - Futures isolated-margin and leverage values remain hypothetical sizing assumptions only. No Binance account settings, private endpoints, or order functions are used.
