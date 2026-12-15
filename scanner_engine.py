@@ -613,8 +613,7 @@ def snapshot(mode: str):
 
 
 def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_rest: bool = False, include_forming: bool = False):
-    # Use WS candles only while this symbol/timeframe is demonstrably fresh.
-    # Otherwise use the shared, rate-limited REST cache/fallback; never score stale WS data.
+    # Score only fresh WebSocket candles. REST fallback is disabled, including cold-start seeding.
     import candle_streams
     raw = candle_streams.get_rows(mode, symbol, tf)
     fresh = candle_streams.is_fresh(mode, symbol, tf)
