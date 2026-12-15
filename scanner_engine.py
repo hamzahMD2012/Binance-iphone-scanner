@@ -1235,7 +1235,8 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
 
 def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str], capital: float,
              risk_pct: float, leverage: int, min_score: int, progress=None, cancel_check=None,
-             selected_symbols: list[str] | None = None):
+             selected_symbols: list[str] | None = None, warmup_timeout_seconds: float = 3600,
+             warmup_poll_seconds: float = 5):
     """Run a read-only scan using only fresh public WebSocket caches."""
     pairs = universe(mode, quote)
     universe_count = len(pairs)
@@ -1258,32 +1259,57 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     covered = set(candle_streams.subscribe_universe(mode, candidates, stream_timeframes, priorities) or [])
     candidates = [symbol for symbol in candidates if symbol in covered]
 
-    # A symbol becomes eligible as soon as at least one selected timeframe has
-    # a complete, fresh 55-candle WebSocket buffer. No REST cold-start seed.
-    # Record readiness by timeframe so a cold start is reported as warm-up,
-    # not misleadingly as a completed scan with zero pairs and zero signals.
+    # Wait for real-time WebSocket buffers; never seed history through REST.
     requested_tfs = [tf for tf in timeframes if tf != "1s"]
-    readiness = {tf: {"ready": 0, "with_rows": 0, "fresh": 0, "max_rows": 0}
-                 for tf in requested_tfs}
-    ready = []
-    for symbol in candidates:
-        symbol_ready = False
-        for tf in requested_tfs:
-            rows = candle_streams.get_rows(mode, symbol, tf)
-            is_fresh = candle_streams.is_fresh(mode, symbol, tf)
-            if rows is not None:
-                readiness[tf]["with_rows"] += 1
-                readiness[tf]["max_rows"] = max(readiness[tf]["max_rows"], len(rows))
-            if is_fresh:
-                readiness[tf]["fresh"] += 1
-            if rows is not None and len(rows) >= 55 and is_fresh:
-                readiness[tf]["ready"] += 1
-                symbol_ready = True
-        if symbol_ready:
-            ready.append(symbol)
+    if not requested_tfs:
+        raise ValueError("Select at least one candle timeframe; 1-second mode is price refresh only.")
+
+    def measure_readiness():
+        snapshot = {tf: {"ready": 0, "with_rows": 0, "fresh": 0, "max_rows": 0} for tf in requested_tfs}
+        ready_symbols = []
+        for symbol in candidates:
+            symbol_ready = False
+            for tf in requested_tfs:
+                rows = candle_streams.get_rows(mode, symbol, tf)
+                fresh = candle_streams.is_fresh(mode, symbol, tf)
+                if rows is not None:
+                    snapshot[tf]["with_rows"] += 1
+                    snapshot[tf]["max_rows"] = max(snapshot[tf]["max_rows"], len(rows))
+                if fresh: snapshot[tf]["fresh"] += 1
+                if rows is not None and len(rows) >= 55 and fresh:
+                    snapshot[tf]["ready"] += 1
+                    symbol_ready = True
+            if symbol_ready: ready_symbols.append(symbol)
+        return snapshot, ready_symbols
+
+    warmup_started = time.monotonic()
+    warmup_deadline = warmup_started + max(0.0, float(warmup_timeout_seconds))
+    readiness, ready = measure_readiness()
+    while not ready and candidates and time.monotonic() < warmup_deadline:
+        if cancel_check and cancel_check(): break
+        remaining = max(0.0, warmup_deadline - time.monotonic())
+        if progress:
+            progress(0, len(candidates), [], "warming", {
+                "ticker_candidates": ticker_candidate_count,
+                "candle_coverage_pairs": len(covered), "candle_ready_pairs": 0,
+                "candle_readiness": readiness,
+                "warmup_elapsed_seconds": int(time.monotonic() - warmup_started),
+                "warmup_timeout_seconds": int(max(0.0, float(warmup_timeout_seconds))),
+            })
+        time.sleep(min(max(0.25, float(warmup_poll_seconds)), remaining))
+        readiness, ready = measure_readiness()
+
     candidates = ready
     candidates.sort(key=lambda symbol: float(ticks[symbol].get("quoteVolume", 0) or 0), reverse=True)
     candle_health = candle_streams.health(mode)
+    warmup_elapsed_seconds = int(time.monotonic() - warmup_started)
+    warmup_timed_out = bool(not candidates and not (cancel_check and cancel_check()) and ticker_candidate_count > 0 and len(covered) > 0)
+    if progress:
+        progress(0, len(candidates), [], "scanning" if candidates else "completed", {
+            "ticker_candidates": ticker_candidate_count,
+            "candle_coverage_pairs": len(covered), "candle_ready_pairs": len(candidates),
+            "candle_readiness": readiness, "warmup_elapsed_seconds": warmup_elapsed_seconds,
+        })
 
     with LIVE_CONTEXT_LOCK:
         LIVE_CONTEXT[mode] = {
@@ -1358,10 +1384,8 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         "candle_coverage_pairs": len(covered), "candle_ready_pairs": len(candidates),
         "candle_readiness": readiness, "candle_feed": candle_health,
         "discovered_pairs": universe_count, "processed": done, "signals": results,
-        "error": (f"No pairs are scan-ready: {ticker_candidate_count} ticker candidates, "
-                  f"{len(covered)} candle-covered, 0 with 55 fresh candles. "
-                  "This REST-free service must warm its WebSocket candle buffers; "
-                  "no historical candles were downloaded.") if not candidates else None,
+        "warmup_elapsed_seconds": warmup_elapsed_seconds,
+        "error": ("Candle warm-up timed out: no pair accumulated 55 fresh WebSocket candles. REST history remains disabled; choose a faster timeframe or allow more warm-up time." if warmup_timed_out else "Scan stopped during candle warm-up." if cancel_check and cancel_check() and not candidates else None),
         "generated_at": int(time.time() * 1000),
     }
 
