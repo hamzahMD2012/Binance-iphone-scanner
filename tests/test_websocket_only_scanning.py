@@ -75,10 +75,10 @@ class RestRecoveryGateTests(unittest.TestCase):
              patch.object(scanner_engine, "_persist_rest_block"), \
              patch.object(scanner_engine.SESSION, "get", return_value=response) as send:
             result = scanner_engine.verify_rest_recovery()
+            self.assertTrue(scanner_engine.REST_RECOVERY_VERIFIED)
         self.assertTrue(result["verified"])
         self.assertTrue(result["probe_sent"])
         send.assert_called_once()
-        self.assertTrue(scanner_engine.REST_RECOVERY_VERIFIED)
 
 
 if __name__ == "__main__":
