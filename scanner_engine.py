@@ -1087,6 +1087,23 @@ def entry_trigger(f: pd.DataFrame, side: str, strategy: str):
     return (bool(ok), "directional_momentum_confirmation" if ok else None)
 
 
+def strategy_evidence_for(frame: pd.DataFrame, side: str, selected: list[str], parts: dict) -> list[dict]:
+    """Return transparent per-playbook scores and independently evaluated trigger states."""
+    evidence=[]
+    for strategy in selected:
+        is_triggered,reason=entry_trigger(frame,side,strategy)
+        score=float(parts.get(strategy,0))
+        contributed=score>0
+        evidence.append({
+            "strategy":strategy,"score":round(score,1),
+            "score_contributed":contributed,
+            "triggered":bool(is_triggered and contributed),
+            "trigger_reason":reason if is_triggered and contributed else None,
+            "classification":"TRIGGERED" if is_triggered and contributed else "SCORING EVIDENCE" if contributed else "NO CURRENT EVIDENCE",
+        })
+    return evidence
+
+
 def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strategies: list[str],
               tick: dict, book: dict, premium: dict, capital: float, risk_pct: float, leverage: int, min_score: int, oi_change: float | None = None, allow_rest: bool = False, include_forming: bool = False):
     # Always calculate the requested frame and the 1h/4h change fields.
@@ -1187,22 +1204,8 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
             elif spread>30: liquidity_penalty+=15
             elif spread>15: liquidity_penalty+=7
             score=max(0,min(100,score-liquidity_penalty))
-            trigger_options=[]
-            strategy_evidence=[]
-            for strategy in selected:
-                is_triggered,reason=entry_trigger(f,side,strategy)
-                strategy_score=float(parts.get(strategy,0))
-                score_contributed=strategy_score>0
-                if is_triggered and score_contributed:
-                    trigger_options.append((strategy_score,strategy,reason))
-                strategy_evidence.append({
-                    "strategy":strategy,
-                    "score":round(strategy_score,1),
-                    "score_contributed":score_contributed,
-                    "triggered":bool(is_triggered and score_contributed),
-                    "trigger_reason":reason if is_triggered and score_contributed else None,
-                    "classification":"TRIGGERED" if is_triggered and score_contributed else "SCORING EVIDENCE" if score_contributed else "NO CURRENT EVIDENCE",
-                })
+            strategy_evidence=strategy_evidence_for(f,side,selected,parts)
+            trigger_options=[(x["score"],x["strategy"],x["trigger_reason"]) for x in strategy_evidence if x["triggered"]]
             if trigger_options:
                 _,best_strategy,trigger_reason=max(trigger_options,key=lambda x:(x[0],x[1]))
                 triggered=True
