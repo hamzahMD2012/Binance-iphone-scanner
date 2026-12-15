@@ -40,15 +40,14 @@ class CandleCacheRoutingTests(unittest.TestCase):
         self.assertIsNotNone(frame)
         self.assertGreaterEqual(len(frame), 50)
 
-    def test_stale_websocket_candles_use_shared_rest_fallback(self):
+    def test_stale_websocket_candles_are_skipped_without_rest_fallback(self):
         candle_streams.seed(*self.key, make_rows())
         with candle_streams.LOCK:
             candle_streams.LAST_WS[self.key]=int(time.time()*1000)-120_000
-        with patch.object(scanner_engine, "get_json", return_value=make_rows()) as rest:
+        with patch.object(scanner_engine, "get_json", side_effect=AssertionError("REST must not be called")) as rest:
             frame=scanner_engine.candles("Spot","BTCUSDT","1m")
-        rest.assert_called_once()
-        self.assertIsNotNone(frame)
-        self.assertGreaterEqual(len(frame), 50)
+        rest.assert_not_called()
+        self.assertIsNone(frame)
 
     def test_stale_websocket_candles_are_not_scored_without_rest_permission(self):
         candle_streams.seed(*self.key, make_rows())
@@ -59,12 +58,12 @@ class CandleCacheRoutingTests(unittest.TestCase):
         rest.assert_not_called()
         self.assertIsNone(frame)
 
-    def test_open_rest_circuit_propagates_without_network_fallback(self):
+    def test_rest_fallback_is_disabled_even_if_circuit_is_open(self):
         with patch.object(scanner_engine, "get_json",
-                          side_effect=scanner_engine.BinanceRestBlocked("blocked")) as rest:
-            with self.assertRaises(scanner_engine.BinanceRestBlocked):
+                          side_effect=AssertionError("REST must not be called")) as rest:
+            with self.assertRaisesRegex(RuntimeError, "REST candle fallback is disabled"):
                 scanner_engine.candles("Spot","BTCUSDT","1m",allow_rest=True)
-        rest.assert_called_once()
+        rest.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -65,26 +65,43 @@ REST_AUDIT_LOCK_PATH = REST_AUDIT_PATH.with_suffix(REST_AUDIT_PATH.suffix + ".lo
 
 def _load_rest_block():
     global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON, REST_BLOCKED_AT
-    global REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
+    global REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT, REST_RECOVERY_VERIFIED
     now_ms = int(time.time() * 1000)
-    candidates = []
-    try:
-        env_ms = int(os.getenv("BINANCE_REST_BLOCKED_UNTIL_MS", "0") or 0)
-        if env_ms > now_ms:
-            candidates.append({"blocked_until_ms": env_ms, "status": 418,
-                               "reason": "Operator-supplied Binance REST ban expiry"})
-    except (TypeError, ValueError):
-        pass
+    saved = {}
+    state_unreadable = False
     try:
         if REST_STATE_PATH.exists():
-            saved = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
-            if int(saved.get("blocked_until_ms", 0)) > now_ms:
-                candidates.append(saved)
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        # A corrupt/missing local state file must never prevent app startup.
+            candidate = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
+            if isinstance(candidate, dict):
+                saved = candidate
+            else:
+                state_unreadable = True
+    except FileNotFoundError:
         pass
-    if candidates:
-        saved = max(candidates, key=lambda x: int(x.get("blocked_until_ms", 0)))
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        state_unreadable = True
+    if state_unreadable:
+        # A damaged state file is not permission to resume REST automatically.
+        saved = {
+            "blocked_until_ms": now_ms, "status": 418,
+            "reason": "REST circuit state is unreadable; manual recovery probe required",
+            "blocked_at_ms": now_ms, "recovery_verified": False,
+        }
+    saved_until = int(saved.get("blocked_until_ms", 0) or 0)
+    env_ms = 0
+    try:
+        env_ms = int(os.getenv("BINANCE_REST_BLOCKED_UNTIL_MS", "0") or 0)
+    except (TypeError, ValueError):
+        pass
+    if env_ms > saved_until:
+        saved = {
+            "blocked_until_ms": env_ms,
+            "status": 418,
+            "reason": "Operator-supplied Binance REST ban expiry",
+            "blocked_at_ms": min(env_ms, now_ms),
+            "recovery_verified": False,
+        }
+    if int(saved.get("blocked_until_ms", 0) or 0) > 0:
         REST_BLOCKED_UNTIL = int(saved["blocked_until_ms"]) / 1000.0
         REST_BLOCK_STATUS = saved.get("status", 418)
         REST_BLOCK_REASON = str(saved.get("reason") or "Persisted Binance REST restriction")
@@ -92,6 +109,8 @@ def _load_rest_block():
         REST_LAST_ENDPOINT = saved.get("last_endpoint")
         REST_LAST_STATUS = saved.get("last_status", REST_BLOCK_STATUS)
         REST_LAST_REQUEST_AT = saved.get("last_request_at_ms", REST_BLOCKED_AT)
+        REST_RECOVERY_VERIFIED = bool(saved.get("recovery_verified", False))
+
 
 def _persist_rest_block():
     """Atomically persist the longest active block for sibling worker processes."""
@@ -103,6 +122,7 @@ def _persist_rest_block():
         "last_endpoint": REST_LAST_ENDPOINT,
         "last_status": REST_LAST_STATUS,
         "last_request_at_ms": REST_LAST_REQUEST_AT,
+        "recovery_verified": bool(REST_RECOVERY_VERIFIED),
     }
     try:
         REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -114,7 +134,9 @@ def _persist_rest_block():
                 except (OSError, ValueError, TypeError, json.JSONDecodeError):
                     saved = {}
                 if int(saved.get("blocked_until_ms", 0) or 0) > payload["blocked_until_ms"]:
-                    payload.update(saved)
+                    # Preserve the longest expiry without overwriting the current
+                    # restriction status or its unverified-recovery flag.
+                    payload["blocked_until_ms"] = int(saved["blocked_until_ms"])
                 for key in ("scheduler_next_request_at_ms", "scheduler_rate_limit_until_ms"):
                     payload[key] = max(int(payload.get(key, 0) or 0),
                                        int(saved.get(key, 0) or 0))
@@ -128,7 +150,7 @@ def _persist_rest_block():
 
 
 def _refresh_rest_block_from_disk():
-    """Refresh process-local state from the shared file used by the backtest child."""
+    """Refresh ban expiry and recovery verification across workers on this instance."""
     try:
         REST_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
         with open(REST_STATE_LOCK_PATH, "a+", encoding="utf-8") as lock_file:
@@ -137,11 +159,24 @@ def _refresh_rest_block_from_disk():
                 saved = json.loads(REST_STATE_PATH.read_text(encoding="utf-8"))
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        if not isinstance(saved, dict):
+            return
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return
     saved_until = int(saved.get("blocked_until_ms", 0) or 0) / 1000.0
+    saved_at = int(saved.get("blocked_at_ms", 0) or 0)
     with REST_CIRCUIT_LOCK:
-        if saved_until > REST_BLOCKED_UNTIL:
+        current_at = int(REST_BLOCKED_AT or 0)
+        if saved_at and (not current_at or saved_at >= current_at):
+            globals()["REST_BLOCKED_UNTIL"] = max(REST_BLOCKED_UNTIL, saved_until)
+            globals()["REST_BLOCK_STATUS"] = saved.get("status", 418)
+            globals()["REST_BLOCK_REASON"] = str(saved.get("reason") or "Persisted Binance REST restriction")
+            globals()["REST_BLOCKED_AT"] = saved.get("blocked_at_ms")
+            globals()["REST_LAST_ENDPOINT"] = saved.get("last_endpoint")
+            globals()["REST_LAST_STATUS"] = saved.get("last_status", REST_BLOCK_STATUS)
+            globals()["REST_LAST_REQUEST_AT"] = saved.get("last_request_at_ms", REST_BLOCKED_AT)
+            globals()["REST_RECOVERY_VERIFIED"] = bool(saved.get("recovery_verified", False))
+        elif saved_until > REST_BLOCKED_UNTIL:
             globals()["REST_BLOCKED_UNTIL"] = saved_until
             globals()["REST_BLOCK_STATUS"] = saved.get("status", 418)
             globals()["REST_BLOCK_REASON"] = str(saved.get("reason") or "Persisted Binance REST restriction")
@@ -149,6 +184,8 @@ def _refresh_rest_block_from_disk():
             globals()["REST_LAST_ENDPOINT"] = saved.get("last_endpoint")
             globals()["REST_LAST_STATUS"] = saved.get("last_status", REST_BLOCK_STATUS)
             globals()["REST_LAST_REQUEST_AT"] = saved.get("last_request_at_ms", REST_BLOCKED_AT)
+            globals()["REST_RECOVERY_VERIFIED"] = bool(saved.get("recovery_verified", False))
+
 
 _load_rest_block()
 
@@ -165,20 +202,89 @@ def rest_health():
                 "reason": REST_BLOCK_REASON, "blocked_at": REST_BLOCKED_AT,
                 "last_endpoint": REST_LAST_ENDPOINT, "last_status": REST_LAST_STATUS,
                 "last_request_at": REST_LAST_REQUEST_AT,
+                "recovery_verified": bool(REST_RECOVERY_VERIFIED),
+                "recovery_required": bool(REST_BLOCKED_AT is not None and not REST_RECOVERY_VERIFIED),
+                "rest_available": (now >= until) and (REST_BLOCKED_AT is None or bool(REST_RECOVERY_VERIFIED)),
                 "policy": "All Binance REST requests pause after HTTP 403/418/429; cached data and WebSocket feeds remain available.",
                 "request_weight_budget_per_minute": TARGET_WEIGHT_PER_MINUTE,
                 "coordination_scope": "Processes sharing this Render instance filesystem; not separate Render services or hosts"}
 
 def _assert_rest_available():
     health = rest_health()
+    reason = None
     if health["blocked"]:
+        reason = (f"Binance REST circuit breaker is OPEN (HTTP {health['status']}); "
+                  f"{health['retry_in_seconds']} seconds remain.")
+    else:
+        with REST_CIRCUIT_LOCK:
+            prior_restriction = REST_BLOCKED_AT is not None
+            recovery_verified = bool(REST_RECOVERY_VERIFIED)
+        if prior_restriction and not recovery_verified:
+            reason = ("The ban timer has elapsed, but REST remains fail-closed until an "
+                      "operator-triggered low-weight recovery probe succeeds.")
+    if reason:
         with REQUEST_AUDIT_LOCK:
             REQUEST_METRICS["blocked_before_send"] += 1
+        raise BinanceRestBlocked(reason + " Public WebSocket feeds remain available.")
+
+
+def verify_rest_recovery():
+    """One explicit low-weight Spot server-time probe; never called automatically."""
+    global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON
+    global REST_BLOCKED_AT, REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT, REST_RECOVERY_VERIFIED
+    health = rest_health()
+    if health["blocked"]:
         raise BinanceRestBlocked(
-            f"Binance REST circuit breaker is OPEN (HTTP {health['status']}). "
-            f"All REST requests are paused for {health['retry_in_seconds']} more seconds. "
-            f"WebSocket feeds and cached data may still be available."
+            f"Ban timer has not elapsed; retry in {health['retry_in_seconds']} seconds."
         )
+    with REST_CIRCUIT_LOCK:
+        if REST_BLOCKED_AT is None or REST_RECOVERY_VERIFIED:
+            return {"verified": True, "probe_sent": False, "reason": "No pending recovery probe."}
+    endpoint = SPOT + "/api/v3/time"
+    started = time.monotonic()
+    try:
+        response = SESSION.get(endpoint, timeout=5)
+        elapsed_ms = (time.monotonic() - started) * 1000
+        if response.status_code in (403, 418, 429):
+            retry_after = response.headers.get("Retry-After")
+            try:
+                wait_seconds = max(1, int(float(retry_after))) if retry_after else 900
+            except (TypeError, ValueError):
+                wait_seconds = 900
+            with REST_CIRCUIT_LOCK:
+                REST_BLOCKED_UNTIL = max(REST_BLOCKED_UNTIL, time.time() + wait_seconds)
+                REST_BLOCK_STATUS = response.status_code
+                REST_BLOCK_REASON = "Recovery probe rejected by Binance; REST remains paused."
+                REST_BLOCKED_AT = int(time.time() * 1000)
+                REST_LAST_ENDPOINT = "/api/v3/time"
+                REST_LAST_STATUS = response.status_code
+                REST_LAST_REQUEST_AT = int(time.time() * 1000)
+                REST_RECOVERY_VERIFIED = False
+                _persist_rest_block()
+            _audit_request("/api/v3/time", response.status_code, elapsed_ms,
+                           error="Recovery probe rejected", estimated_weight=1)
+            raise BinanceRestBlocked(
+                f"Binance rejected the single recovery probe with HTTP {response.status_code}; "
+                f"REST paused for at least {wait_seconds} seconds."
+            )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("serverTime"), (int, float)):
+            raise RuntimeError("Recovery probe returned an unexpected server-time payload.")
+        with REST_CIRCUIT_LOCK:
+            REST_RECOVERY_VERIFIED = True
+            REST_LAST_ENDPOINT = "/api/v3/time"
+            REST_LAST_STATUS = 200
+            REST_LAST_REQUEST_AT = int(time.time() * 1000)
+            REST_BLOCK_REASON = "Low-weight Binance server-time recovery probe succeeded."
+            _persist_rest_block()
+        _audit_request("/api/v3/time", 200, elapsed_ms,
+                       request_params=None, estimated_weight=1)
+        return {"verified": True, "probe_sent": True, "endpoint": "/api/v3/time"}
+    except requests.RequestException as exc:
+        _audit_request("/api/v3/time", "NETWORK_ERROR", (time.monotonic() - started) * 1000,
+                       error=exc, estimated_weight=1)
+        raise
 
 def _reserve_global_request_slot(interval_seconds: float) -> int:
     """Reserve the next weighted request slot across processes on this container."""
@@ -354,7 +460,7 @@ def _request_weight(url: str, params: dict | None = None) -> int:
 def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: float = 0):
     global NEXT_REQUEST_AT, RATE_LIMIT_UNTIL, LAST_WEIGHT_HEADERS
     global REST_BLOCKED_UNTIL, REST_BLOCK_STATUS, REST_BLOCK_REASON
-    global REST_BLOCKED_AT, REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT
+    global REST_BLOCKED_AT, REST_LAST_ENDPOINT, REST_LAST_STATUS, REST_LAST_REQUEST_AT, REST_RECOVERY_VERIFIED
     key = (url, repr(sorted((params or {}).items())))
     now = time.monotonic()
     if cache_ttl > 0:
@@ -435,6 +541,7 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
                             REST_LAST_ENDPOINT = endpoint
                             REST_LAST_STATUS = response.status_code
                             REST_LAST_REQUEST_AT = int(time.time() * 1000)
+                            REST_RECOVERY_VERIFIED = False
                             _persist_rest_block()
                         with REQUEST_LOCK:
                             RATE_LIMIT_UNTIL = max(RATE_LIMIT_UNTIL, time.monotonic() + wait_seconds)
@@ -471,60 +578,57 @@ def get_json(url: str, params: dict | None = None, timeout: int = 8, cache_ttl: 
     return data
 
 def universe(mode: str, quote: str):
+    """Discover currently active symbols from the public ticker WebSocket cache only."""
     mode, quote = mode.title(), quote.upper()
     if mode not in ("Spot", "Futures") or (quote not in QUOTES and quote != "ALL"):
         raise ValueError("Choose Spot or Isolated Perpetual Futures and USDT, USDC, or USD.")
-    key = (mode, quote); now = time.time()
-    with CACHE_LOCK:
-        hit = CACHE.get(key)
-        if hit and now-hit[0] < 21600: return list(hit[1])
-    if quote == "ALL":
-        assets = ("USDT","USDC","USD") if mode == "Spot" else ("USDT","USDC")
-        pairs = sorted(set(sym for asset in assets for sym in universe(mode,asset)))
-    elif mode == "Spot":
-        data = get_json(SPOT + "/api/v3/exchangeInfo", cache_ttl=21600)
-        pairs = [x["symbol"] for x in data.get("symbols", [])
-                 if x.get("status") == "TRADING" and x.get("quoteAsset") == quote
-                 and x.get("isSpotTradingAllowed", True)
-                 and not any(x.get("baseAsset","").endswith(s) for s in ("UP","DOWN","BULL","BEAR"))]
-    else:
-        data = get_json(FUT + "/fapi/v1/exchangeInfo", cache_ttl=21600)
-        pairs = [x["symbol"] for x in data.get("symbols", [])
-                 if x.get("status") == "TRADING" and x.get("contractType") == "PERPETUAL"
-                 and x.get("quoteAsset") == quote]
-    pairs.sort()
-    with CACHE_LOCK: CACHE[key] = (now, pairs)
-    return pairs
+    import market_streams
+    import candle_streams
+    feed = market_streams.snapshot(mode)
+    now_ms = int(time.time() * 1000)
+    if not feed.get("connected") or not feed.get("updated_at") or now_ms - int(feed["updated_at"]) > 15000:
+        raise RuntimeError(f"{mode} public ticker WebSocket is disconnected or stale; Binance REST is not used as a fallback.")
+    symbols, _priorities = candle_streams.symbols_from_live_feed(feed, mode=mode)
+    if quote != "ALL":
+        symbols = [symbol for symbol in symbols if symbol.endswith(quote)]
+    return symbols
+
 
 def snapshot(mode: str):
-    base = FUT if mode == "Futures" else SPOT
-    path = "/fapi/v1" if mode == "Futures" else "/api/v3"
-    tick = get_json(base + path + "/ticker/24hr", cache_ttl=60)
-    book = get_json(base + path + "/ticker/bookTicker", cache_ttl=60)
-    ticks = {x["symbol"]: x for x in tick}
-    books = {x["symbol"]: x for x in book}
-    premiums = {}
-    if mode == "Futures":
+    """Normalize public WebSocket caches; never query REST ticker/book endpoints."""
+    import market_streams
+    feed = market_streams.snapshot(mode)
+    now_ms = int(time.time() * 1000)
+    if not feed.get("connected") or not feed.get("updated_at") or now_ms - int(feed["updated_at"]) > 15000:
+        raise RuntimeError(f"{mode} public ticker WebSocket is disconnected or stale; Binance REST is not used as a fallback.")
+    ticks = {}
+    for item in feed.get("prices", []):
+        symbol = str(item.get("symbol") or "").upper()
         try:
-            premiums = {x["symbol"]: x for x in get_json(FUT + "/fapi/v1/premiumIndex", cache_ttl=60)}
-        except BinanceRestBlocked:
-            raise
-        except Exception:
-            pass
+            price = float(item.get("price") or 0)
+            opened = float(item.get("open_price") or 0)
+            volume = float(item.get("quote_volume_24h") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not symbol or price <= 0:
+            continue
+        change = ((price / opened) - 1.0) * 100.0 if opened > 0 else 0.0
+        ticks[symbol] = {
+            "symbol": symbol, "lastPrice": price, "priceChangePercent": change,
+            "quoteVolume": volume, "received_at": item.get("received_at"),
+        }
+    books = dict(feed.get("books") or {})
+    premiums = dict(feed.get("premiums") or {})
     return ticks, books, premiums
 
-def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_rest: bool = True, include_forming: bool = False):
-    # Use WS candles only while this symbol/timeframe is demonstrably fresh.
-    # Otherwise use the shared, rate-limited REST cache/fallback; never score stale WS data.
+
+def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_rest: bool = False, include_forming: bool = False):
+    # Score only fresh WebSocket candles. REST fallback is disabled, including cold-start seeding.
     import candle_streams
     raw = candle_streams.get_rows(mode, symbol, tf)
     fresh = candle_streams.is_fresh(mode, symbol, tf)
-    if allow_rest and (not raw or len(raw) < 55 or not fresh):
-        base, path = (FUT, "/fapi/v1/klines") if mode == "Futures" else (SPOT, "/api/v3/klines")
-        fallback = get_json(base + path, {"symbol": symbol, "interval": tf, "limit": 100}, cache_ttl=60 if tf=="1m" else 120)
-        if fallback:
-            candle_streams.seed(mode, symbol, tf, fallback)
-            raw = candle_streams.get_rows(mode, symbol, tf) or fallback
+    if allow_rest:
+        raise RuntimeError("Binance REST candle fallback is disabled; wait for WebSocket candle coverage.")
     if not raw or len(raw) < 55 or (not allow_rest and not fresh): return None
     cols = ["time","open","high","low","close","volume","close_time","quote_volume","trades","taker_base","taker_quote","ignore"]
     f = pd.DataFrame(raw, columns=cols)
@@ -965,7 +1069,7 @@ def entry_trigger(f: pd.DataFrame, side: str, strategy: str):
 
 
 def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strategies: list[str],
-              tick: dict, book: dict, premium: dict, capital: float, risk_pct: float, leverage: int, min_score: int, oi_change: float | None = None, allow_rest: bool = True, include_forming: bool = False):
+              tick: dict, book: dict, premium: dict, capital: float, risk_pct: float, leverage: int, min_score: int, oi_change: float | None = None, allow_rest: bool = False, include_forming: bool = False):
     # Always calculate the requested frame and the 1h/4h change fields.
     needed=list(dict.fromkeys(timeframes+["1h","4h"]))
     frames={}
@@ -1132,153 +1236,119 @@ def scan_pair(mode: str, quote: str, symbol: str, timeframes: list[str], strateg
 def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str], capital: float,
              risk_pct: float, leverage: int, min_score: int, progress=None, cancel_check=None,
              selected_symbols: list[str] | None = None):
-    # Refuse immediately during a Binance restriction; do not discover symbols or schedule workers.
-    health=rest_health()
-    if health["blocked"]:
-        raise BinanceRestBlocked(f"Binance REST blocked (HTTP {health['status']}); {health['retry_in_seconds']}s remain. WebSocket feeds may continue.")
-    pairs=universe(mode,quote)
-    universe_count=len(pairs)
+    """Run a read-only scan using only fresh public WebSocket caches."""
+    pairs = universe(mode, quote)
+    universe_count = len(pairs)
     if selected_symbols is not None:
-        requested=list(dict.fromkeys(str(s).strip().upper() for s in selected_symbols if str(s).strip()))
-        invalid=sorted(set(requested).difference(pairs))
+        requested = list(dict.fromkeys(str(x).strip().upper() for x in selected_symbols if str(x).strip()))
+        invalid = sorted(set(requested).difference(pairs))
         if invalid:
-            raise ValueError("Selected symbols are not active in the requested Binance market: "+", ".join(invalid[:10]))
+            raise ValueError("Selected symbols are not active in the live Binance WebSocket universe: " + ", ".join(invalid[:10]))
         if not requested:
-            raise ValueError("Select at least one active Binance pair, or choose all pairs.")
-        selected=set(requested)
-        pairs=[symbol for symbol in pairs if symbol in selected]
-    ticks,books,premiums=snapshot(mode)
-    # Prefer the live all-market WebSocket last price when the feed and symbol
-    # update are fresh; REST 24h statistics and book snapshots remain available.
-    try:
-        import market_streams
-        live=market_streams.snapshot(mode)
-        now_ms=int(time.time()*1000)
-        if live.get("connected") and live.get("updated_at") and now_ms-live["updated_at"]<=15000:
-            for item in live.get("prices",[]):
-                sym=item.get("symbol")
-                received=item.get("received_at")
-                if sym in ticks and received and now_ms-received<=15000 and item.get("price"):
-                    ticks[sym]["lastPrice"]=item["price"]
-    except Exception:
-        pass
-    candidates=[s for s in pairs if s in ticks and s in books]
+            raise ValueError("Select at least one active pair, or choose all active pairs.")
+        selected = set(requested)
+        pairs = [symbol for symbol in pairs if symbol in selected]
+
+    ticks, books, premiums = snapshot(mode)
+    candidates = [symbol for symbol in pairs if symbol in ticks]
+    stream_timeframes = list(dict.fromkeys(list(timeframes) + ["1h", "4h"]))
+    import candle_streams
+    priorities = {symbol: float(ticks[symbol].get("quoteVolume", 0) or 0) for symbol in candidates}
+    covered = set(candle_streams.subscribe_universe(mode, candidates, stream_timeframes, priorities) or [])
+    candidates = [symbol for symbol in candidates if symbol in covered]
+
+    # A symbol becomes eligible as soon as at least one selected timeframe has
+    # a complete, fresh 55-candle WebSocket buffer. No REST cold-start seed.
+    ready = []
+    for symbol in candidates:
+        if any(
+            (rows := candle_streams.get_rows(mode, symbol, tf)) is not None
+            and len(rows) >= 55
+            and candle_streams.is_fresh(mode, symbol, tf)
+            for tf in timeframes if tf != "1s"
+        ):
+            ready.append(symbol)
+    candidates = ready
+    candidates.sort(key=lambda symbol: float(ticks[symbol].get("quoteVolume", 0) or 0), reverse=True)
+
     with LIVE_CONTEXT_LOCK:
-        LIVE_CONTEXT[mode] = {"quote":quote,"timeframes":list(timeframes),"strategies":list(strategies),"capital":capital,"risk_pct":risk_pct,"leverage":leverage,"min_score":min_score,"ticks":{s:dict(ticks[s]) for s in candidates},"books":{s:dict(books[s]) for s in candidates},"premiums":{s:dict(premiums.get(s,{}) or {}) for s in candidates},"oi_changes":{},"symbols":list(candidates)}
-    # Rank candle subscriptions by 24h quote volume. Scan scoring below is limited to
-    # fresh candles in this bounded WebSocket subset; no per-symbol kline REST fallback.
-    stream_timeframes=list(dict.fromkeys(list(timeframes)+["1h","4h"]))
-    try:
-        import candle_streams
-        priorities={s:float(ticks[s].get("quoteVolume",0) or 0) for s in candidates}
-        candle_coverage=candle_streams.subscribe_universe(mode,candidates,stream_timeframes,priorities)
-        covered=set(candle_coverage or [])
-        candidates=[s for s in candidates if s in covered]
-        # Process the best liquidity first; preserve the stream coverage selection itself.
-        candidates.sort(key=lambda s:float(ticks[s].get("quoteVolume",0) or 0),reverse=True)
-    except Exception:
-        candidates=[]
-    with LIVE_CONTEXT_LOCK:
-        if mode in LIVE_CONTEXT:
-            LIVE_CONTEXT[mode]["symbols"]=list(candidates)
-            LIVE_CONTEXT[mode]["ticks"]={s:dict(ticks[s]) for s in candidates}
-            LIVE_CONTEXT[mode]["books"]={s:dict(books[s]) for s in candidates}
-            LIVE_CONTEXT[mode]["premiums"]={s:dict(premiums.get(s,{}) or {}) for s in candidates}
-    # A tiny, rate-limited cold-start bootstrap keeps the scanner usable
-    # without downloading candles for the entire subscribed universe. At most
-    # 8 symbols x selected timeframes are seeded; the shared weighted scheduler
-    # remains the final limiter. All other symbols wait for their WS buffers.
-    bootstrap_symbols=set(candidates[:8])
-    results=[]
-    def work(sym):
-        if cancel_check and cancel_check(): return []
-        actual_quote=next((q for q in ("USDT","USDC","USD") if sym.endswith(q)),quote)
-        # Bounded cold-start: seed only the eight highest-liquidity symbols,
-        # and only missing/stale selected timeframes. Never issue per-symbol OI
-        # REST requests. All requests pass through the shared weighted scheduler.
-        import candle_streams
-        if sym in bootstrap_symbols:
-            base,path=(FUT,"/fapi/v1/klines") if mode=="Futures" else (SPOT,"/api/v3/klines")
-            for tf in stream_timeframes:
-                if cancel_check and cancel_check(): return []
-                if tf not in TIMEFRAMES: continue
-                cached=candle_streams.get_rows(mode,sym,tf)
-                if cached and len(cached)>=55 and candle_streams.is_fresh(mode,sym,tf):
-                    continue
-                try:
-                    history=get_json(base+path,{"symbol":sym,"interval":tf,"limit":100},cache_ttl=21600)
-                    if history and len(history)>=55:
-                        candle_streams.seed(mode,sym,tf,history)
-                        candle_streams.mark_seeded(mode,sym,tf)
-                except BinanceRestBlocked:
-                    raise
-                except Exception:
-                    continue
-        oi_change=None; oi_value=None
+        LIVE_CONTEXT[mode] = {
+            "quote": quote, "timeframes": list(timeframes), "strategies": list(strategies),
+            "capital": capital, "risk_pct": risk_pct, "leverage": leverage, "min_score": min_score,
+            "ticks": {symbol: dict(ticks[symbol]) for symbol in candidates},
+            "books": {symbol: dict(books.get(symbol, {})) for symbol in candidates},
+            "premiums": {symbol: dict(premiums.get(symbol, {}) or {}) for symbol in candidates},
+            "oi_changes": {}, "symbols": list(candidates),
+        }
+
+    results = []
+    def work(symbol):
+        if cancel_check and cancel_check():
+            return []
+        actual_quote = next((q for q in ("USDT", "USDC", "USD") if symbol.endswith(q)), quote)
+        # Open-interest history is deliberately omitted: no per-symbol REST fan-out.
+        oi_change = None
         with LIVE_CONTEXT_LOCK:
-            if mode in LIVE_CONTEXT: LIVE_CONTEXT[mode]["oi_changes"][sym]=oi_change
-        # Normal scans are WebSocket-first: symbols/timeframes without fresh subscribed candles are skipped rather than triggering per-symbol REST klines.
-        rows=scan_pair(mode,actual_quote,sym,timeframes,strategies,ticks[sym],books[sym],premiums.get(sym,{}),capital,risk_pct,leverage,min_score,oi_change,allow_rest=False)
-        return rows
-    # Bounded rolling work queue + shared throttle. Do not enqueue the entire
-    # exchange universe: keep at most one small batch in memory, stop scheduling
-    # immediately on cancellation or a REST circuit-breaker trip, and let only
-    # the currently in-flight requests finish.
-    # Process one symbol at a time; the shared IP-weight scheduler remains the final guard.
-    worker_count=1
+            if mode in LIVE_CONTEXT:
+                LIVE_CONTEXT[mode]["oi_changes"][symbol] = oi_change
+        return scan_pair(
+            mode, actual_quote, symbol, timeframes, strategies, ticks[symbol],
+            books.get(symbol, {}), premiums.get(symbol, {}) or {}, capital, risk_pct,
+            leverage, min_score, oi_change, allow_rest=False
+        )
+
+    # One worker keeps CPU and memory bounded. The queue schedules only covered,
+    # ready symbols and stops promptly when the user cancels.
+    worker_count = 1
+    done = 0
     with ThreadPoolExecutor(max_workers=worker_count) as pool:
-        symbols_iter=iter(candidates)
-        pending={}
+        symbols_iter = iter(candidates)
+        pending = {}
         def submit_next():
             if cancel_check and cancel_check():
                 return False
             try:
-                symbol=next(symbols_iter)
+                symbol = next(symbols_iter)
             except StopIteration:
                 return False
-            pending[pool.submit(work,symbol)]=symbol
+            pending[pool.submit(work, symbol)] = symbol
             return True
-        for _ in range(worker_count):
-            if not submit_next():
-                break
-        done=0
-        rest_blocked=False
+        submit_next()
         while pending:
             if cancel_check and cancel_check():
                 for future in pending:
                     future.cancel()
                 break
-            completed,_=wait(tuple(pending),return_when=FIRST_COMPLETED)
+            completed, _ = wait(tuple(pending), return_when=FIRST_COMPLETED)
             for future in completed:
-                symbol=pending.pop(future)
+                symbol = pending.pop(future)
                 try:
                     results.extend(future.result())
-                except BinanceRestBlocked as exc:
-                    results.append({"mode":mode,"symbol":symbol,"error":str(exc)})
-                    rest_blocked=True
-                    break
                 except Exception as exc:
-                    results.append({"mode":mode,"symbol":symbol,"error":str(exc)})
-                done+=1
+                    results.append({"mode": mode, "symbol": symbol, "error": str(exc)})
+                done += 1
                 if progress:
-                    progress(done,len(candidates),results)
-            if rest_blocked or (cancel_check and cancel_check()):
+                    progress(done, len(candidates), results)
+            if cancel_check and cancel_check():
                 for future in pending:
                     future.cancel()
                 break
-            # Refill only the slots that have actually completed. This avoids
-            # thousands of queued futures and prevents new work after a stop.
-            while len(pending)<worker_count and submit_next():
+            while len(pending) < worker_count and submit_next():
                 pass
-    results.sort(key=lambda x:(x.get("qualified",False),x.get("score",0),x.get("quote_volume_24h",0)),reverse=True)
-    scan_error=next((x["error"] for x in results if x.get("error") and "Binance REST" in x["error"]),None)
-    return {"mode":mode,"quote_asset":quote,"total_pairs":len(candidates),"universe_pairs":universe_count,
-            "selected_pairs":len(candidates),"requested_pairs":len(pairs),"candle_coverage_pairs":len(candidates),"discovered_pairs":universe_count,"processed":done,"signals":results,"error":scan_error,
-            "generated_at":int(time.time()*1000)}
+
+    results.sort(key=lambda row: (row.get("qualified", False), row.get("score", 0), row.get("quote_volume_24h", 0)), reverse=True)
+    return {
+        "mode": mode, "quote_asset": quote, "total_pairs": len(candidates),
+        "universe_pairs": universe_count, "selected_pairs": len(candidates),
+        "requested_pairs": len(pairs), "candle_coverage_pairs": len(candidates),
+        "discovered_pairs": universe_count, "processed": done, "signals": results,
+        "error": None, "generated_at": int(time.time() * 1000),
+    }
 
 def live_prices(mode: str):
-    base,path=(FUT,"/fapi/v1/ticker/price") if mode=="Futures" else (SPOT,"/api/v3/ticker/price")
-    return get_json(base+path)
+    import market_streams
+    feed = market_streams.snapshot(mode)
+    return [{"symbol": x.get("symbol"), "price": x.get("price")} for x in feed.get("prices", [])]
 
 
 def live_recalculate(mode: str, max_symbols: int = 60):

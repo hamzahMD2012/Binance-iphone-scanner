@@ -18,6 +18,7 @@ class RestCircuitPersistenceTests(unittest.TestCase):
                     scanner_engine.REST_BLOCK_STATUS = 418
                     scanner_engine.REST_BLOCK_REASON = "test ban"
                     scanner_engine.REST_BLOCKED_AT = 123456
+                    scanner_engine.REST_RECOVERY_VERIFIED = False
                     scanner_engine.REST_LAST_ENDPOINT = "https://api.binance.com/api/v3/klines"
                     scanner_engine.REST_LAST_STATUS = 418
                     scanner_engine.REST_LAST_REQUEST_AT = 123457
@@ -31,6 +32,7 @@ class RestCircuitPersistenceTests(unittest.TestCase):
                     scanner_engine.REST_BLOCK_STATUS = None
                     scanner_engine.REST_BLOCK_REASON = None
                     scanner_engine.REST_BLOCKED_AT = None
+                    scanner_engine.REST_RECOVERY_VERIFIED = False
                     scanner_engine.REST_LAST_ENDPOINT = None
                     scanner_engine.REST_LAST_STATUS = None
                     scanner_engine.REST_LAST_REQUEST_AT = None
@@ -42,7 +44,7 @@ class RestCircuitPersistenceTests(unittest.TestCase):
                 self.assertEqual(health["reason"], "test ban")
                 self.assertEqual(health["last_status"], 418)
 
-    def test_expired_ban_is_not_restored(self):
+    def test_expired_ban_still_requires_manual_recovery_probe(self):
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "rest-circuit.json"
             state_path.write_text(json.dumps({
@@ -55,8 +57,30 @@ class RestCircuitPersistenceTests(unittest.TestCase):
                     scanner_engine.REST_BLOCKED_UNTIL = 0
                     scanner_engine.REST_BLOCK_STATUS = None
                     scanner_engine.REST_BLOCK_REASON = None
+                    scanner_engine.REST_BLOCKED_AT = None
+                    scanner_engine.REST_RECOVERY_VERIFIED = False
                     scanner_engine._load_rest_block()
-                self.assertFalse(scanner_engine.rest_health()["blocked"])
+                health = scanner_engine.rest_health()
+                self.assertFalse(health["blocked"])
+                self.assertTrue(health["recovery_required"])
+                self.assertFalse(health["rest_available"])
+
+    def test_corrupt_state_fails_closed_until_recovery_probe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "rest-circuit.json"
+            state_path.write_text("not-json", encoding="utf-8")
+            with patch.object(scanner_engine, "REST_STATE_PATH", state_path):
+                with scanner_engine.REST_CIRCUIT_LOCK:
+                    scanner_engine.REST_BLOCKED_UNTIL = 0
+                    scanner_engine.REST_BLOCK_STATUS = None
+                    scanner_engine.REST_BLOCK_REASON = None
+                    scanner_engine.REST_BLOCKED_AT = None
+                    scanner_engine.REST_RECOVERY_VERIFIED = False
+                    scanner_engine._load_rest_block()
+                health = scanner_engine.rest_health()
+                self.assertTrue(health["recovery_required"])
+                self.assertFalse(health["rest_available"])
+                self.assertIn("unreadable", health["reason"])
 
 
 if __name__ == "__main__":

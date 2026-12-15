@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, threading, subprocess, sys, json, time, base64, fcntl
+import os, threading, subprocess, sys, json, time, base64, fcntl, secrets
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional
@@ -28,10 +28,8 @@ class ScanRequest(BaseModel):
     quote_asset:str='USDT'
 
 def fetch_json(url,params=None,timeout=12):
-    # Route every legacy scan/monitor request through the same instance-wide
-    # Binance IP-weight scheduler used by the V2 scanner.
-    import scanner_engine
-    return scanner_engine.get_json(url,params=params,timeout=timeout,cache_ttl=2)
+    # Fail closed: legacy per-symbol REST data access is not part of this build.
+    raise RuntimeError("Direct Binance REST market-data fetching is disabled. Use public WebSocket caches.")
 
 def candles(mode,symbol,interval,limit):
     base=FUT if mode=='Futures' else SPOT
@@ -198,15 +196,9 @@ def _release_global_job(token: str):
 
 @app.get('/api/symbols')
 def api_symbols(mode: str = 'Futures', quote_asset: str = 'USDT'):
-    if discover_symbols is None: raise HTTPException(503, 'Dynamic symbol discovery unavailable')
-    health = intraday_engine.rest_health()
-    if health['blocked']:
-        raise HTTPException(503, f"Binance REST paused (HTTP {health['status']}); retry in {health['retry_in_seconds']}s.")
-    try:
-        items = discover_symbols(mode, quote_asset)
-        return {'mode': mode, 'quote_asset': quote_asset.upper(), 'count': len(items), 'symbols': [x['symbol'] for x in items]}
-    except ValueError as e: raise HTTPException(400, str(e))
-    except Exception as e: raise HTTPException(502, f'Binance metadata unavailable: {e}')
+    # Legacy endpoint intentionally disabled: symbol discovery must use the
+    # public WebSocket cache through /api/v2/universe.
+    raise HTTPException(410, "REST-based symbol discovery is disabled. Use /api/v2/universe for live WebSocket symbols.")
 
 @app.post('/api/scan/all/start')
 def start_all_market_scan(payload: dict):
@@ -275,43 +267,24 @@ def _v2_state(session):
         return V2_SCAN_SESSIONS[session]
 @app.get("/api/v2/universe")
 def v2_universe(mode: str = "Spot", quote_asset: str = "USDT"):
-    # Serve a clearly marked stale in-process universe cache during a Binance
-    # restriction, but never represent it as current or allow it to imply that
-    # a scan can run. If no cache exists, return 503 with the breaker details.
+    # Local public-WebSocket cache only. No exchangeInfo REST request is made.
     try:
-        health=intraday_engine.rest_health()
-        if health["blocked"]:
-            mode=mode.title(); quote=quote_asset.upper()
-            if mode not in ("Spot","Futures") or (quote not in intraday_engine.QUOTES and quote!="ALL"):
-                raise HTTPException(400,"Choose Spot or Futures and a supported quote asset.")
-            with intraday_engine.CACHE_LOCK:
-                if quote=="ALL":
-                    assets=("USDT","USDC","USD") if mode=="Spot" else ("USDT","USDC")
-                    cached=sorted(set(sym for asset in assets for sym in intraday_engine.CACHE.get((mode,asset),(0,[]))[1]))
-                else:
-                    cached=list(intraday_engine.CACHE.get((mode,quote),(0,[]))[1])
-            if cached:
-                return {"mode":mode,"quote_asset":quote,"count":len(cached),"symbols":cached,
-                        "stale":True,"scan_available":False,"rest":health,
-                        "message":"Showing previously cached symbols only. Full scans are paused while Binance REST is blocked."}
-            raise HTTPException(status_code=503,detail={
-                "code":"BINANCE_REST_BLOCKED","message":"Binance REST is blocked; no cached active-pair universe is available.",
-                "retry_in_seconds":health["retry_in_seconds"],"status":health["status"],
-                "scan_available":False,"live_feeds_may_continue":True})
-        pairs=intraday_engine.universe(mode,quote_asset)
-        return {"mode":mode,"quote_asset":quote_asset.upper(),"count":len(pairs),"symbols":pairs,
-                "stale":False,"scan_available":True}
+        mode = mode.title()
+        quote = quote_asset.upper()
+        if mode not in ("Spot", "Futures") or (quote not in intraday_engine.QUOTES and quote != "ALL"):
+            raise HTTPException(400, "Choose Spot or Futures and a supported quote asset.")
+        pairs = intraday_engine.universe(mode, quote)
+        return {"mode": mode, "quote_asset": quote, "count": len(pairs),
+                "symbols": pairs, "source": "public_websocket", "rest_requests": 0,
+                "scan_available": True, "stale": False}
     except HTTPException:
         raise
-    except ValueError as e:
-        raise HTTPException(400,str(e))
-    except intraday_engine.BinanceRestBlocked as e:
-        health=intraday_engine.rest_health()
-        raise HTTPException(status_code=503,detail={"code":"BINANCE_REST_BLOCKED","message":str(e),
-            "retry_in_seconds":health["retry_in_seconds"],"status":health["status"],
-            "scan_available":False,"live_feeds_may_continue":True})
-    except Exception as e:
-        raise HTTPException(502,f"Binance symbol discovery failed: {e}")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(503, {"code": "WEBSOCKET_FEED_UNAVAILABLE",
+                                  "message": str(exc), "rest_requests": 0})
+
 @app.post("/api/v2/scan/start")
 def v2_scan_start(payload: dict):
     token = _claim_global_job('v2-market-scan')
@@ -330,13 +303,10 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
     strategies=list(dict.fromkeys(str(x) for x in payload.get("strategies",list(intraday_engine.STRATEGIES))))
     if quote not in intraday_engine.QUOTES and quote!="ALL": raise HTTPException(400,"Quote asset must be USDT, USDC, or USD")
     if mode=="Futures" and quote=="USD": raise HTTPException(400,"Choose USDT or USDC for USD-M perpetual Futures.")
-    # REST health is checked before symbol validation so a blocked exchange
-    # returns a clear 503 without attempting metadata discovery or validation.
-    rest_state=intraday_engine.rest_health()
-    if rest_state["blocked"]:
-        raise HTTPException(503, f"Binance REST temporarily paused (HTTP {rest_state['status']}); retry in {rest_state['retry_in_seconds']}s. WebSocket/live cached data remain available.")
+    # Live scans use public WebSocket ticker, book/funding and candle caches.
+    # Binance REST ban state must never gate this zero-REST path.
     if BACKTEST.get("running") or SCAN_ALL.get("running"):
-        raise HTTPException(409,"Another REST-intensive scanner/backtest job is active. Wait for it to finish before starting a scan.")
+        raise HTTPException(409,"Another scanner/backtest job is active. Wait for it to finish before starting a scan.")
     if not tfs or any(x not in intraday_engine.TIMEFRAMES for x in tfs): raise HTTPException(400,"Choose supported candle timeframes.")
     if not strategies or any(x not in intraday_engine.STRATEGIES for x in strategies): raise HTTPException(400,"Choose at least one valid scoring setup")
     selected_symbols=payload.get("symbols")
@@ -482,48 +452,30 @@ _BINANCE_CONNECTIVITY_LAST_RUN = 0.0
 
 @app.get("/api/v2/binance-connectivity")
 def v2_binance_connectivity():
-    global _BINANCE_CONNECTIVITY_LAST_RUN
-    with _BINANCE_CONNECTIVITY_LOCK:
-        now = time.monotonic()
-        remaining = 300 - (now - _BINANCE_CONNECTIVITY_LAST_RUN)
-        if remaining > 0:
-            raise HTTPException(429, f"Diagnostic recently run; retry in {int(remaining) + 1}s.")
-        _BINANCE_CONNECTIVITY_LAST_RUN = now
-
-    checks = {}
-    for market, url in (("spot", SPOT + "/api/v3/time"),
-                        ("futures", FUT + "/fapi/v1/time")):
-        started = time.monotonic()
-        try:
-            # Diagnostics must obey the exact same shared weighted scheduler,
-            # circuit breaker, audit trail and Retry-After handling as scans.
-            payload = intraday_engine.get_json(url, timeout=8, cache_ttl=0)
-            checks[market] = {
-                "server_time": payload.get("serverTime") if isinstance(payload, dict) else None,
-                "latency_ms": round((time.monotonic() - started) * 1000, 1),
-                "status": "ok",
-            }
-        except intraday_engine.BinanceRestBlocked as exc:
-            checks[market] = {
-                "status": "paused_by_rest_guard",
-                "error": str(exc)[:300],
-                "latency_ms": round((time.monotonic() - started) * 1000, 1),
-            }
-        except Exception as exc:
-            checks[market] = {
-                "status": "error",
-                "error": str(exc)[:300],
-                "latency_ms": round((time.monotonic() - started) * 1000, 1),
-            }
-    return {"diagnostic": "read_only_public_time_endpoints",
-            "origin": "this_render_instance",
-            "checks": checks,
-            "note": "Two low-weight public GET requests through the shared REST scheduler and circuit breaker; no account or trading endpoints."}
+    # Explicitly disabled: a connectivity check would generate Binance REST traffic.
+    raise HTTPException(410, "Binance REST connectivity probes are disabled. Feed health is available from /api/v2/feed-health.")
 
 @app.get("/api/v2/rest-health")
 def v2_rest_health():
     # Local diagnostics only; never makes a Binance request.
     return intraday_engine.rest_health()
+
+@app.post("/api/v2/rest-recovery-probe")
+def v2_rest_recovery_probe(payload: dict):
+    # One low-weight Binance server-time probe, only after the ban timer expires.
+    # This endpoint is inert unless an operator configures a private token.
+    expected = os.getenv("BINANCE_REST_RECOVERY_TOKEN", "")
+    supplied = str(payload.get("token") or "")
+    if not expected:
+        raise HTTPException(404, "REST recovery probe is not configured.")
+    if not supplied or not secrets.compare_digest(supplied, expected):
+        raise HTTPException(403, "Invalid recovery authorization.")
+    try:
+        return intraday_engine.verify_rest_recovery()
+    except intraday_engine.BinanceRestBlocked as exc:
+        raise HTTPException(503, str(exc))
+    except Exception as exc:
+        raise HTTPException(502, f"Recovery probe failed: {str(exc)[:180]}")
 
 @app.get("/api/v2/rest-diagnostics")
 def v2_rest_diagnostics(limit: int = 50):
@@ -618,12 +570,9 @@ def _api_scan_reserved(req:ScanRequest):
 
 @app.post('/api/backtest/start')
 def start_backtest(payload:dict):
-    token = _claim_global_job('historical-backtest')
-    try:
-        return _start_backtest_reserved(payload, token)
-    except Exception:
-        _release_global_job(token)
-        raise
+    # The historical downloader uses Binance REST klines and is disabled until
+    # a separately reviewed bulk historical data source is implemented.
+    raise HTTPException(410, "Historical backtesting is disabled in the REST-free scanner build.")
 
 def _start_backtest_reserved(payload:dict, job_token: str):
     health = intraday_engine.rest_health()

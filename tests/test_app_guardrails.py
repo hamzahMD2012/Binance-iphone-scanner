@@ -41,26 +41,40 @@ class ScannerApiGuardrailTests(unittest.TestCase):
                     fcntl.flock(other_worker_fd, fcntl.LOCK_UN)
                     os.close(other_worker_fd)
 
-    def test_rest_block_is_reported_before_pair_validation(self):
-        blocked = {
-            "blocked": True,
-            "status": 418,
-            "retry_in_seconds": 3600,
-        }
+    def test_websocket_universe_remains_available_during_rest_ban(self):
+        with patch.object(app.intraday_engine, "rest_health", return_value={"blocked": True}), \
+             patch.object(app.intraday_engine, "universe", return_value=["BTCUSDT"]):
+            result = app.v2_universe("Spot", "USDT")
+        self.assertEqual(result["symbols"], ["BTCUSDT"])
+        self.assertEqual(result["source"], "public_websocket")
+        self.assertEqual(result["rest_requests"], 0)
+
+    def test_scan_start_is_not_gated_by_rest_ban(self):
         payload = {
-            "mode": "Spot",
-            "quote_asset": "USDT",
-            "session": "full-spot",
-            "timeframes": ["1m"],
-            "strategies": ["trend_pullback"],
-            "symbols": ["BTCUSDT"],
+            "mode": "Spot", "quote_asset": "USDT", "session": "full-spot",
+            "timeframes": ["1m"], "strategies": ["trend_pullback"],
         }
-        with patch.object(app.intraday_engine, "rest_health", return_value=blocked), \
-             patch.object(app.intraday_engine, "universe", side_effect=AssertionError("must not call Binance metadata")):
-            with self.assertRaises(HTTPException) as raised:
-                app.v2_scan_start(payload)
-        self.assertEqual(raised.exception.status_code, 503)
-        self.assertIn("temporarily paused", str(raised.exception.detail))
+        try:
+            with patch.object(app.intraday_engine, "rest_health", return_value={"blocked": True}), \
+                 patch("app.threading.Thread") as thread:
+                result = app._v2_scan_start_reserved(payload, "test-token")
+            self.assertTrue(result["started"])
+            thread.return_value.start.assert_called_once()
+        finally:
+            app.V2_ACTIVE_SESSION = None
+            app.V2_SCAN_SESSIONS.pop("full-spot", None)
+            app.V2_CANCEL_EVENTS.pop("full-spot", None)
+
+    def test_rest_only_legacy_routes_are_disabled(self):
+        with self.assertRaises(HTTPException) as symbols:
+            app.api_symbols("Spot", "USDT")
+        self.assertEqual(symbols.exception.status_code, 410)
+        with self.assertRaises(HTTPException) as connectivity:
+            app.v2_binance_connectivity()
+        self.assertEqual(connectivity.exception.status_code, 410)
+        with self.assertRaises(HTTPException) as backtest:
+            app.start_backtest({})
+        self.assertEqual(backtest.exception.status_code, 410)
 
 
 if __name__ == "__main__":
