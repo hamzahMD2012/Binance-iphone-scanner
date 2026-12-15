@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, threading, subprocess, sys, json, time, base64, fcntl
+import os, threading, subprocess, sys, json, time, base64, fcntl, secrets
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional
@@ -461,6 +461,23 @@ def v2_binance_connectivity():
 def v2_rest_health():
     # Local diagnostics only; never makes a Binance request.
     return intraday_engine.rest_health()
+
+@app.post("/api/v2/rest-recovery-probe")
+def v2_rest_recovery_probe(payload: dict):
+    # One low-weight Binance server-time probe, only after the ban timer expires.
+    # This endpoint is inert unless an operator configures a private token.
+    expected = os.getenv("BINANCE_REST_RECOVERY_TOKEN", "")
+    supplied = str(payload.get("token") or "")
+    if not expected:
+        raise HTTPException(404, "REST recovery probe is not configured.")
+    if not supplied or not secrets.compare_digest(supplied, expected):
+        raise HTTPException(403, "Invalid recovery authorization.")
+    try:
+        return intraday_engine.verify_rest_recovery()
+    except intraday_engine.BinanceRestBlocked as exc:
+        raise HTTPException(503, str(exc))
+    except Exception as exc:
+        raise HTTPException(502, f"Recovery probe failed: {str(exc)[:180]}")
 
 @app.get("/api/v2/rest-diagnostics")
 def v2_rest_diagnostics(limit: int = 50):
