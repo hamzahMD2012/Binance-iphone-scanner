@@ -237,7 +237,8 @@ def _start_all_market_scan_reserved(payload: dict, job_token: str):
             with SCAN_ALL_LOCK: SCAN_ALL['error']=str(exc)
         finally:
             with SCAN_ALL_LOCK: SCAN_ALL['running']=False; SCAN_ALL['done']=True; SCAN_ALL['updated_at']=int(time.time()*1000)
-            _release_global_job(job_token)
+            if job_token:
+                _release_global_job(job_token)
     try:
         threading.Thread(target=worker, name='binance-all-market-scan', daemon=True).start()
     except Exception:
@@ -287,14 +288,11 @@ def v2_universe(mode: str = "Spot", quote_asset: str = "USDT"):
 
 @app.post("/api/v2/scan/start")
 def v2_scan_start(payload: dict):
-    token = _claim_global_job('v2-market-scan')
-    try:
-        return _v2_scan_start_reserved(payload, token)
-    except Exception:
-        _release_global_job(token)
-        raise
+    # Live scanning has its own lifecycle and must not contend with the
+    # independent historical-data/backtesting workflow.
+    return _v2_scan_start_reserved(payload, None)
 
-def _v2_scan_start_reserved(payload: dict, job_token: str):
+def _v2_scan_start_reserved(payload: dict, job_token: str | None = None):
     mode=str(payload.get("mode","Spot")).title(); quote=str(payload.get("quote_asset","USDT")).upper()
     session=str(payload.get("session") or ("full-"+mode.lower()))
     expected="Futures" if session.endswith("futures") else "Spot"
@@ -305,8 +303,8 @@ def _v2_scan_start_reserved(payload: dict, job_token: str):
     if mode=="Futures" and quote=="USD": raise HTTPException(400,"Choose USDT or USDC for USD-M perpetual Futures.")
     # Live scans use public WebSocket ticker, book/funding and candle caches.
     # Binance REST ban state must never gate this zero-REST path.
-    if BACKTEST.get("running") or SCAN_ALL.get("running"):
-        raise HTTPException(409,"Another scanner/backtest job is active. Wait for it to finish before starting a scan.")
+    if SCAN_ALL.get("running"):
+        raise HTTPException(409,"A legacy market scan is active. Wait for it to finish before starting a live scan.")
     if not tfs or any(x not in intraday_engine.TIMEFRAMES for x in tfs): raise HTTPException(400,"Choose supported candle timeframes.")
     if not strategies or any(x not in intraday_engine.STRATEGIES for x in strategies): raise HTTPException(400,"Choose at least one valid scoring setup")
     selected_symbols=payload.get("symbols")
@@ -581,8 +579,8 @@ def _start_backtest_reserved(payload:dict, job_token: str):
     if health['blocked']:
         raise HTTPException(503, f"Binance REST paused (HTTP {health['status']}); retry in {health['retry_in_seconds']}s.")
     if BACKTEST['running']: raise HTTPException(409,'A backtest is already running')
-    if V2_ACTIVE_SESSION is not None or SCAN_ALL.get("running"):
-        raise HTTPException(409,"A live scanner is active. Stop or finish it before starting a REST-intensive backtest.")
+    if SCAN_ALL.get("running"):
+        raise HTTPException(409,"A legacy scan is active. Wait for it to finish before starting backtesting.")
     days=int(payload.get('days',180))
     raw_symbols=payload.get('symbols',['BTCUSDT','ETHUSDT','SOLUSDT'])
     if not isinstance(raw_symbols,list) or not raw_symbols or len(raw_symbols)>10:
