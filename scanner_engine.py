@@ -1328,7 +1328,9 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     if not requested_tfs:
         raise ValueError("Select at least one candle timeframe; 1-second mode is price refresh only.")
 
-    readiness = {tf: {"ready": 0, "with_rows": 0, "fresh": 0, "max_rows": 0} for tf in requested_tfs}
+    minimum_rows = strategy_min_bars(strategies)
+    readiness = {tf: {"ready": 0, "with_rows": 0, "fresh": 0, "max_rows": 0,
+                      "required_rows": minimum_rows, "selected_strategies": list(strategies)} for tf in requested_tfs}
     ready = []
     for symbol in candidates:
         symbol_ready = False
@@ -1432,7 +1434,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         "candle_readiness": readiness, "candle_feed": candle_health,
         "discovered_pairs": universe_count, "processed": done, "signals": results,
         "warmup_elapsed_seconds": warmup_elapsed_seconds,
-        "error": ("No live ticker candidates were available from the public WebSocket feed (0 ticker candidates)." if ticker_candidate_count == 0 else f"No candle streams are assigned: {ticker_candidate_count} ticker candidates, 0 candle-covered." if len(covered) == 0 else "No pair currently has 50 fresh live WebSocket candles. Live Scan does not download historical data; use the separate Backtesting historical-data workflow for history." if not candidates and not (cancel_check and cancel_check()) else "Scan stopped before any pair was ready." if cancel_check and cancel_check() and not candidates else None),
+        "error": ("No live ticker candidates were available from the public WebSocket feed (0 ticker candidates)." if ticker_candidate_count == 0 else f"No candle streams are assigned: {ticker_candidate_count} ticker candidates, 0 candle-covered." if len(covered) == 0 else "No pair currently has enough fresh live WebSocket candles for any selected candle strategy. Strategy-specific minimums are shown above; Live Scan never downloads historical data." if not candidates and not (cancel_check and cancel_check()) else "Scan stopped before any pair was ready." if cancel_check and cancel_check() and not candidates else None),
         "generated_at": int(time.time() * 1000),
     }
 
