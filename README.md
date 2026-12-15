@@ -38,7 +38,7 @@ For a proper Home Screen PWA, deploy the app to an HTTPS URL first. Open that UR
 ## Cloud deployment (Render)
 1. Create a new Render Web Service from this folder/repository.
 2. Select Docker runtime (the included `Dockerfile` and `render.yaml` are provided).
-3. Attach a persistent disk mounted at `/app/data` (the included Render blueprint requests 5 GB). The REST circuit-breaker state is stored under this mount. Set `BINANCE_REST_RECOVERY_TOKEN` to a long random secret before any operator-triggered recovery probe.
+3. Attach a persistent disk mounted at `/app/data` (the included Render blueprint requests 5 GB) if the selected Render plan supports it. The REST circuit-breaker state is stored under this mount. The current Singapore service is on Render Free, so do not assume its local filesystem survives replacement/redeploy. If no persistent disk is available, set `BINANCE_REST_BLOCKED_UNTIL_MS` manually to the known absolute ban expiry after any confirmed restriction. Set `BINANCE_REST_RECOVERY_TOKEN` to a long random secret before any operator-triggered recovery probe.
 4. Deploy and open the HTTPS URL in Safari.
 5. Add it to the iPhone Home Screen.
 
