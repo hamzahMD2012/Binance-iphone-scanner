@@ -237,8 +237,6 @@ def _start_all_market_scan_reserved(payload: dict, job_token: str):
             with SCAN_ALL_LOCK: SCAN_ALL['error']=str(exc)
         finally:
             with SCAN_ALL_LOCK: SCAN_ALL['running']=False; SCAN_ALL['done']=True; SCAN_ALL['updated_at']=int(time.time()*1000)
-            if job_token:
-                _release_global_job(job_token)
     try:
         threading.Thread(target=worker, name='binance-all-market-scan', daemon=True).start()
     except Exception:
@@ -368,7 +366,8 @@ def _v2_scan_start_reserved(payload: dict, job_token: str | None = None):
                     if stopped: state["error"]="Stopped by user. Partial results are preserved."
                     if V2_ACTIVE_SESSION==session: V2_ACTIVE_SESSION=None
                     V2_CANCEL_EVENTS.pop(session,None)
-            _release_global_job(job_token)
+            if job_token:
+                _release_global_job(job_token)
     try:
         threading.Thread(target=worker,name="binance-"+session,daemon=True).start()
     except Exception:
