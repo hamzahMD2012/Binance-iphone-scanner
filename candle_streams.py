@@ -187,5 +187,5 @@ def subscribe_from_live_feed(mode: str, feed: dict, timeframes: list[str]):
 def health(mode: str):
  with LOCK:
   result=dict(STATUS[mode])
-  result["coverage_policy"]="Highest 24h quote-volume symbols; 900 streams maximum per market process; candle history is seeded on scan start"
+  result["coverage_policy"]="Highest 24h quote-volume symbols; up to 900 public WebSocket kline streams per market process; cold-start candle buffers build only from live WebSocket updates (no REST history seed)"
   return result
