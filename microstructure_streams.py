@@ -14,8 +14,8 @@ UNSUPPORTED_QUOTE_SUFFIXES = ("FDUSD", "BUSD", "TUSD", "USDP", "EUR", "TRY", "BR
 TRADE_RETENTION_MS = 60 * 60 * 1000
 LOCK = threading.RLock()
 STATE = {
-    "Spot": {"connected": False, "channels": {}, "symbols": [], "depth": {}, "trades": {}, "updated_at": None, "started_at": None, "error": None},
-    "Futures": {"connected": False, "channels": {}, "symbols": [], "depth": {}, "trades": {}, "updated_at": None, "started_at": None, "liquidations": deque(maxlen=5000), "error": None},
+    "Spot": {"connected": False, "channels": {}, "channel_health": {}, "symbols": [], "depth": {}, "trades": {}, "updated_at": None, "started_at": None, "error": None},
+    "Futures": {"connected": False, "channels": {}, "channel_health": {}, "symbols": [], "depth": {}, "trades": {}, "updated_at": None, "started_at": None, "liquidations": deque(maxlen=5000), "error": None},
 }
 CONFIG: dict[str, dict[str, Any]] = {}
 THREADS: dict[tuple[str, str], threading.Thread] = {}
@@ -75,6 +75,19 @@ def _process(mode: str, data: Any):
                 pass
         state["updated_at"] = now
 
+def _next_reconnect_backoff(backoff: int, uptime_seconds: float) -> int:
+    """Reset only after a stable session; short flaps must back off exponentially."""
+    if uptime_seconds >= 60:
+        return 5
+    return min(max(5, int(backoff) * 2), 120)
+
+
+def _refresh_connected(mode: str) -> None:
+    state = STATE[mode]
+    required = list(CONFIG.get(mode, {}).get("channels", {}).keys())
+    state["connected"] = bool(required) and all(state["channels"].get(x, False) for x in required)
+
+
 def _worker(mode: str, channel: str):
     if mode == "Spot":
         base = "wss://data-stream.binance.vision/stream"
@@ -89,22 +102,45 @@ def _worker(mode: str, channel: str):
             cfg = CONFIG.get(mode)
             streams = list(cfg["channels"].get(channel, [])) if cfg else []
             version = cfg["version"] if cfg else 0
+            health = STATE[mode]["channel_health"].setdefault(channel, {})
+            health["last_attempt_at"] = _now_ms()
+            health["attempts"] = int(health.get("attempts", 0)) + 1
         if not streams or websocket is None:
             time.sleep(3)
             continue
         app = None
+        opened_at = None
+
         def on_open(ws):
-            nonlocal backoff
-            backoff = 5
+            nonlocal opened_at
+            opened_at = time.monotonic()
+            now = _now_ms()
             with LOCK:
                 state = STATE[mode]
                 state["channels"][channel] = True
-                required = list(CONFIG.get(mode, {}).get("channels", {}).keys())
-                state["connected"] = bool(required) and all(state["channels"].get(x, False) for x in required)
+                channel_health = state["channel_health"].setdefault(channel, {})
+                channel_health.update({
+                    "connected": True,
+                    "connected_at": now,
+                    "last_open_at": now,
+                    "last_message_at": None,
+                    "last_close_at": None,
+                    "last_close_code": None,
+                    "last_close_reason": None,
+                    "last_error": None,
+                    "reconnect_delay_seconds": None,
+                })
+                _refresh_connected(mode)
                 state["error"] = None
             ws.send(json.dumps({"method": "SUBSCRIBE", "params": streams, "id": 8101}))
+
         def on_message(_ws, message):
             try:
+                now = _now_ms()
+                with LOCK:
+                    channel_health = STATE[mode]["channel_health"].setdefault(channel, {})
+                    channel_health["last_message_at"] = now
+                    channel_health["last_error"] = None
                 obj = json.loads(message)
                 stream = obj.get("stream") if isinstance(obj, dict) else None
                 payload = obj.get("data", obj) if isinstance(obj, dict) else obj
@@ -113,39 +149,71 @@ def _worker(mode: str, channel: str):
                     payload["e"] = "depthUpdate"
                     payload["s"] = stream.split("@", 1)[0].upper()
                 _process(mode, payload)
-            except Exception:
-                pass
+            except Exception as exc:
+                with LOCK:
+                    STATE[mode]["channel_health"].setdefault(channel, {})["last_error"] = str(exc)[:200]
+
         def on_error(_ws, error):
+            message = str(error)[:200]
             with LOCK:
-                STATE[mode]["error"] = str(error)[:200]
-        def on_close(_ws, _code, _message):
+                state = STATE[mode]
+                state["error"] = message
+                channel_health = state["channel_health"].setdefault(channel, {})
+                channel_health["last_error"] = message
+                channel_health["connected"] = False
+                state["channels"][channel] = False
+                _refresh_connected(mode)
+
+        def on_close(_ws, code, message):
+            nonlocal backoff
+            now = _now_ms()
+            uptime = max(0.0, time.monotonic() - opened_at) if opened_at is not None else 0.0
             with LOCK:
                 state = STATE[mode]
                 state["channels"][channel] = False
-                required = list(CONFIG.get(mode, {}).get("channels", {}).keys())
-                state["connected"] = bool(required) and all(state["channels"].get(x, False) for x in required)
+                channel_health = state["channel_health"].setdefault(channel, {})
+                channel_health.update({
+                    "connected": False,
+                    "last_close_at": now,
+                    "last_close_code": code,
+                    "last_close_reason": str(message or "")[:180],
+                    "last_uptime_seconds": round(uptime, 1),
+                })
+                if code is not None or message:
+                    reason = f"WebSocket closed ({code}): {str(message or '')[:160]}"
+                    channel_health["last_error"] = reason
+                    state["error"] = reason
+                _refresh_connected(mode)
+            backoff = _next_reconnect_backoff(backoff, uptime)
+
         try:
             app = websocket.WebSocketApp(base, on_open=on_open, on_message=on_message,
                                          on_error=on_error, on_close=on_close)
             with LOCK:
                 SOCKETS[key] = app
-            app.run_forever(ping_interval=120, ping_timeout=30, reconnect=0)
+            # Shorter keepalive detects half-open remote connections sooner.
+            app.run_forever(ping_interval=30, ping_timeout=10, ping_payload="microstructure-keepalive",
+                            reconnect=0)
         except Exception as exc:
+            message = str(exc)[:200]
             with LOCK:
-                STATE[mode]["error"] = str(exc)[:200]
+                state = STATE[mode]
+                state["error"] = message
+                state["channel_health"].setdefault(channel, {})["last_error"] = message
         with LOCK:
             if SOCKETS.get(key) is app:
                 SOCKETS.pop(key, None)
             state = STATE[mode]
             state["channels"][channel] = False
-            required = list(CONFIG.get(mode, {}).get("channels", {}).keys())
-            state["connected"] = bool(required) and all(state["channels"].get(x, False) for x in required)
+            channel_health = state["channel_health"].setdefault(channel, {})
+            channel_health["connected"] = False
+            _refresh_connected(mode)
             changed = bool(CONFIG.get(mode) and CONFIG[mode]["version"] != version)
+            channel_health["reconnect_delay_seconds"] = 1 if changed else backoff
         if changed:
             backoff = 1
             continue
-        time.sleep(min(backoff, 30) * random.uniform(0.8, 1.2))
-        backoff = min(backoff * 2, 30)
+        time.sleep(min(backoff, 120) * random.uniform(0.8, 1.2))
 
 def subscribe_from_feed(mode: str, feed: dict, max_symbols: int = MAX_SYMBOLS):
     """Subscribe only to top quote-volume symbols already present in public ticker WS cache."""
@@ -185,6 +253,8 @@ def subscribe_from_feed(mode: str, feed: dict, max_symbols: int = MAX_SYMBOLS):
         CONFIG[mode] = {"channels": channels, "signature": signature, "version": version}
         STATE[mode]["symbols"] = symbols
         STATE[mode]["channels"] = {name: False for name in channels}
+        for name in channels:
+            STATE[mode]["channel_health"].setdefault(name, {}).update({"connected": False})
         for channel in channels:
             key = (mode, channel)
             thread = THREADS.get(key)
@@ -316,6 +386,7 @@ def health(mode: str):
     with LOCK:
         state = STATE[mode]
         return {"connected": bool(state["connected"]), "channels": dict(state["channels"]),
+                "channel_health": {name: dict(details) for name, details in state.get("channel_health", {}).items()},
                 "symbols": len(state["symbols"]), "subscribed_symbols": list(state["symbols"]),
                 "updated_at": state["updated_at"], "error": state["error"],
                 "stream_count": sum(len(x) for x in CONFIG.get(mode, {}).get("channels", {}).values()),
