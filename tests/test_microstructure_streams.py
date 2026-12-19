@@ -41,5 +41,25 @@ class MicrostructureSafetyTests(unittest.TestCase):
     def test_futures_liquidation_buffer_capacity_is_bounded(self):
         self.assertEqual(feed.STATE["Futures"]["liquidations"].maxlen,5000)
 
+    def test_reconnect_backoff_grows_after_short_connection_flaps(self):
+        self.assertEqual(feed._next_reconnect_backoff(5, 2.0), 10)
+        self.assertEqual(feed._next_reconnect_backoff(10, 8.0), 20)
+        self.assertEqual(feed._next_reconnect_backoff(80, 3.0), 120)
+
+    def test_reconnect_backoff_resets_only_after_stable_session(self):
+        self.assertEqual(feed._next_reconnect_backoff(80, 60.0), 5)
+        self.assertEqual(feed._next_reconnect_backoff(40, 59.9), 80)
+
+    def test_health_exposes_independent_channel_diagnostics_without_rest(self):
+        with feed.LOCK:
+            feed.STATE["Futures"]["channel_health"]["market"] = {
+                "connected": False, "last_error": "remote host lost",
+                "reconnect_delay_seconds": 20,
+            }
+        health = feed.health("Futures")
+        self.assertIn("market", health["channel_health"])
+        self.assertEqual(health["channel_health"]["market"]["last_error"], "remote host lost")
+        self.assertEqual(health["rest_requests"], 0)
+
 if __name__ == "__main__":
     unittest.main()
