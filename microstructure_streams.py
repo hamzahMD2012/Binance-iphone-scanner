@@ -110,6 +110,7 @@ def _worker(mode: str, channel: str):
             continue
         app = None
         opened_at = None
+        close_callback_called = False
 
         def on_open(ws):
             nonlocal opened_at
@@ -165,7 +166,8 @@ def _worker(mode: str, channel: str):
                 _refresh_connected(mode)
 
         def on_close(_ws, code, message):
-            nonlocal backoff
+            nonlocal backoff, close_callback_called
+            close_callback_called = True
             now = _now_ms()
             uptime = max(0.0, time.monotonic() - opened_at) if opened_at is not None else 0.0
             with LOCK:
@@ -194,7 +196,13 @@ def _worker(mode: str, channel: str):
             # Shorter keepalive detects half-open remote connections sooner.
             app.run_forever(ping_interval=30, ping_timeout=10, ping_payload="microstructure-keepalive",
                             reconnect=0)
+            if not close_callback_called:
+                uptime = max(0.0, time.monotonic() - opened_at) if opened_at is not None else 0.0
+                backoff = _next_reconnect_backoff(backoff, uptime)
         except Exception as exc:
+            if not close_callback_called:
+                uptime = max(0.0, time.monotonic() - opened_at) if opened_at is not None else 0.0
+                backoff = _next_reconnect_backoff(backoff, uptime)
             message = str(exc)[:200]
             with LOCK:
                 state = STATE[mode]
