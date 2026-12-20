@@ -116,3 +116,15 @@ Without VAPID configuration, the in-app alert inbox and foreground notifications
 - Microstructure is sampled once per symbol per scan. Its delta contribution is ignored unless at least 20 trades and at least half of the requested 15-minute observation window are present. The microstructure API reports observed trade coverage and buffer-capacity caveats.
 - USD-M Futures uses funding, mark/index basis and public liquidation context where available. Open-interest history and historical funding backtesting are disabled in this REST-free build; maintenance-margin tiers and liquidation prices are not estimated.
 - Futures isolated-margin and leverage values remain hypothetical sizing assumptions only. No Binance account settings, private endpoints, or order functions are used.
+
+
+## Claude feature integration
+
+- Browser-local signal journal with CSV export and live mark-to-market price updates.
+- Configurable minimum stop-distance filter (0.30%, 0.40%, 0.60%).
+- Late-entry protection: exclude entries already beyond +0.6R or -0.5R.
+- Independent Spot/Futures settings persist in browser storage.
+- Display cap defaults to 10 opportunities per direction.
+- One-second live price refresh is enabled by default; this is not a one-second candle timeframe or a full-market rescan every second.
+- These additions do not create additional Binance API requests and do not enable order execution.
+- Liquid Movers / seven-day range ranking and additional historical OI/long-short-ratio ingestion are not included in this commit; they require a separately rate-limited public-data implementation.
