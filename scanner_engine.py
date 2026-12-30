@@ -31,8 +31,9 @@ STRATEGY_MIN_BARS = {
 }
 OI_STRATEGIES={"oi_price_confirmation","oi_acceleration","oi_flush_reversal"}
 def strategy_min_bars(strategies):
+    """Return the largest warm-up needed by any selected candle strategy."""
     usable=[k for k in strategies if k in STRATEGIES and k not in OI_STRATEGIES]
-    return min((STRATEGY_MIN_BARS.get(k,50) for k in usable),default=None)
+    return max((STRATEGY_MIN_BARS.get(k,50) for k in usable),default=None)
 
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Binance-Intraday-Scanner/2.1"})
@@ -63,6 +64,7 @@ REST_BLOCKED_AT = None
 REST_LAST_ENDPOINT = None
 REST_LAST_STATUS = None
 REST_LAST_REQUEST_AT = None
+REST_RECOVERY_VERIFIED = False
 REST_CIRCUIT_LOCK = threading.Lock()
 
 # Persist the circuit-breaker expiry to the local filesystem so an ordinary
@@ -613,6 +615,34 @@ def universe(mode: str, quote: str):
     return symbols
 
 
+
+def seed_candle_history(mode: str, symbols: list[str], timeframes: list[str], required_rows: int, max_symbols: int = 20, progress_callback=None) -> dict:
+    """Seed a bounded high-volume subset through the shared REST limiter."""
+    import candle_streams
+    mode=mode.title(); base=FUT if mode=="Futures" else SPOT
+    path="/fapi/v1/klines" if mode=="Futures" else "/api/v3/klines"
+    frames=list(dict.fromkeys(tf for tf in timeframes if tf in TIMEFRAMES and tf!="1s"))
+    if not frames or not symbols: return {"attempted":0,"seeded":0,"skipped":0,"errors":[],"blocked":False}
+    limit=max(22,min(100,int(required_rows or 50)+2))
+    ordered=list(dict.fromkeys(symbols))[:max(1,min(int(max_symbols),30))]
+    attempted=seeded=skipped=0; errors=[]; blocked=False; total=len(ordered)*len(frames)
+    for symbol in ordered:
+        for tf in frames:
+            cached=candle_streams.get_rows(mode,symbol,tf)
+            if cached and len(cached)>=limit-1 and candle_streams.is_fresh(mode,symbol,tf): skipped+=1; continue
+            attempted+=1
+            try:
+                rows=get_json(base+path,{"symbol":symbol,"interval":tf,"limit":limit},timeout=10,cache_ttl=30)
+                if not isinstance(rows,list) or len(rows)<min(7,limit): errors.append({"symbol":symbol,"timeframe":tf,"error":"Binance returned insufficient kline rows"})
+                else: candle_streams.seed(mode,symbol,tf,rows); candle_streams.mark_seeded(mode,symbol,tf); seeded+=1
+            except BinanceRestBlocked as exc:
+                blocked=True; errors.append({"symbol":symbol,"timeframe":tf,"error":str(exc)[:180]}); break
+            except Exception as exc: errors.append({"symbol":symbol,"timeframe":tf,"error":str(exc)[:180]})
+            if progress_callback: progress_callback({"attempted":attempted,"seeded":seeded,"skipped":skipped,"total":total,"symbol":symbol,"timeframe":tf,"blocked":blocked})
+        if blocked: break
+    return {"attempted":attempted,"seeded":seeded,"skipped":skipped,"total":total,"errors":errors[:20],"blocked":blocked,"symbols_targeted":len(ordered),"timeframes":frames,"rows_per_timeframe":limit,"source":"Binance public REST klines via shared limiter"}
+
+
 def snapshot(mode: str):
     """Normalize public WebSocket caches; never query REST ticker/book endpoints."""
     import market_streams
@@ -642,13 +672,12 @@ def snapshot(mode: str):
 
 
 def candles(mode: str, symbol: str, tf: str, need_avwap: bool = False, allow_rest: bool = False, include_forming: bool = False):
-    # Score only fresh WebSocket candles. REST fallback is disabled, including cold-start seeding.
+    # Direct scoring consumes the seeded cache and subsequent live WebSocket updates.
     import candle_streams
     raw = candle_streams.get_rows(mode, symbol, tf)
     fresh = candle_streams.is_fresh(mode, symbol, tf)
-    if allow_rest:
-        raise RuntimeError("Binance REST candle fallback is disabled; wait for WebSocket candle coverage.")
-    if not raw or len(raw) < 6 or (not allow_rest and not fresh): return None
+    if allow_rest: raise RuntimeError("Direct REST candle fallback is disabled; use bounded candle bootstrap.")
+    if not raw or len(raw) < 6 or not fresh: return None
     cols = ["time","open","high","low","close","volume","close_time","quote_volume","trades","taker_base","taker_quote","ignore"]
     f = pd.DataFrame(raw, columns=cols)
     for c in ("open","high","low","close","volume","quote_volume","taker_base"):
@@ -1322,14 +1351,20 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
     covered = set(candle_streams.subscribe_universe(mode, candidates, stream_timeframes, priorities) or []).intersection(candidates)
     candidates = [symbol for symbol in candidates if symbol in covered]
 
-    # Live Scan is deliberately independent of the historical-data collector.
-    # It reads only already-arrived public WebSocket candles and never waits for
-    # history downloads or a candle warm-up timer. Backtest owns historical data.
-    requested_tfs = [tf for tf in timeframes if tf != "1s"]
-    if not requested_tfs:
-        raise ValueError("Select at least one candle timeframe; 1-second mode is price refresh only.")
+    # Bounded public REST bootstrap for top-volume symbols; all requests pass through get_json's shared limiter.
+    requested_tfs=[tf for tf in timeframes if tf!="1s"]
+    minimum_rows=strategy_min_bars(strategies)
+    seed_frames=list(dict.fromkeys(requested_tfs+["1h","4h"]))
+    seed_order=sorted(candidates,key=lambda symbol:float(ticks[symbol].get("quoteVolume",0) or 0),reverse=True)
+    seed_diagnostics={"attempted":0,"seeded":0,"skipped":0,"blocked":False,"status":"not_started","symbols_targeted":min(20,len(seed_order)),"timeframes":seed_frames}
+    if seed_order and minimum_rows is not None:
+        try:
+            seed_diagnostics=seed_candle_history(mode,seed_order,seed_frames,minimum_rows,max_symbols=20,
+                progress_callback=lambda detail: progress(detail.get("attempted",0),detail.get("total",0),[],"seeding_candles",{"ticker_candidates":ticker_candidate_count,"candle_coverage_pairs":len(covered),"candle_ready_pairs":0,"candle_readiness":{},"warmup_elapsed_seconds":0,"candle_seed":dict(detail),"momentum_candidates":momentum_candidates}) if progress else None)
+            seed_diagnostics["status"]="blocked" if seed_diagnostics.get("blocked") else "completed"
+        except Exception as exc: seed_diagnostics.update(status="error",errors=[str(exc)[:180]])
+    if not requested_tfs: raise ValueError("Select at least one candle timeframe; 1-second mode is price refresh only.")
 
-    minimum_rows = strategy_min_bars(strategies)
     readiness = {tf: {"ready": 0, "with_rows": 0, "fresh": 0, "max_rows": 0,
                       "required_rows": minimum_rows, "selected_strategies": list(strategies)} for tf in requested_tfs}
     ready = []
@@ -1359,7 +1394,7 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         progress(0, len(candidates), [], "scanning" if candidates else "completed", {
             "ticker_candidates": ticker_candidate_count,
             "candle_coverage_pairs": len(covered), "candle_ready_pairs": len(candidates),
-            "candle_readiness": readiness, "warmup_elapsed_seconds": 0, "momentum_candidates": momentum_candidates,
+            "candle_readiness": readiness, "warmup_elapsed_seconds": 0, "momentum_candidates": momentum_candidates, "candle_seed": seed_diagnostics,
         })
 
     with LIVE_CONTEXT_LOCK:
@@ -1433,10 +1468,10 @@ def run_scan(mode: str, quote: str, timeframes: list[str], strategies: list[str]
         "universe_pairs": universe_count, "selected_pairs": len(candidates),
         "requested_pairs": len(pairs), "ticker_candidates": ticker_candidate_count,
         "candle_coverage_pairs": len(covered), "candle_ready_pairs": len(candidates),
-        "candle_readiness": readiness, "candle_feed": candle_health,
+        "candle_readiness": readiness, "candle_feed": candle_health, "candle_seed": seed_diagnostics,
         "discovered_pairs": universe_count, "processed": done, "signals": results,
         "warmup_elapsed_seconds": warmup_elapsed_seconds,
-        "error": ("No live ticker candidates were available from the public WebSocket feed (0 ticker candidates)." if ticker_candidate_count == 0 else f"No candle streams are assigned: {ticker_candidate_count} ticker candidates, 0 candle-covered." if len(covered) == 0 else "No pair currently has enough fresh live WebSocket candles for any selected candle strategy. Strategy-specific minimums are shown above; Live Scan never downloads historical data." if not candidates and not (cancel_check and cancel_check()) else "Scan stopped before any pair was ready." if cancel_check and cancel_check() and not candidates else None),
+        "error": ("No live ticker candidates were available from the public WebSocket feed (0 ticker candidates)." if ticker_candidate_count == 0 else f"No candle streams are assigned: {ticker_candidate_count} ticker candidates, 0 candle-covered." if len(covered) == 0 else "No pair has enough fresh candles yet. Check candle-seed status and Binance REST health; live WebSocket warm-up remains available." if not candidates and not (cancel_check and cancel_check()) else "Scan stopped before any pair was ready." if cancel_check and cancel_check() and not candidates else None),
         "generated_at": int(time.time() * 1000),
     }
 
